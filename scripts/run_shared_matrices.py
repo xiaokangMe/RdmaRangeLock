@@ -419,7 +419,7 @@ def main():
         raise SystemExit("zipf must be finite and nonnegative")
     if any(w in ("ycsb-e","ycsb-e-skew") for w in config["workloads"]) and any(type(n) is not int or n<1 for n in config["ranges"]):
         raise SystemExit("YCSB-E scan widths must be positive integers")
-    if set(config["local_ccs"]) - {"none", "record-2pl", "gap-lock", "next-key", "prior-key", "hierarchical", "predicate", "exact-range", "precision-lock", "griffin-pl", "citron"}: raise SystemExit("invalid local protocols")
+    if set(config["local_ccs"]) - {"none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "precision-lock", "griffin-pl", "citron"}: raise SystemExit("invalid local protocols")
     if args.mode in ("local","both") and not config["local_ccs"]:raise SystemExit("empty local protocols")
     if args.mode in ("cross-host","both") and not config["rdma_ccs"]:raise SystemExit("empty RDMA protocols")
     if set(config["rdma_ccs"]) - {"rdma-record-2pl", "rdma-gap-lock", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-precision-lock", "rdma-griffin-pl"}: raise SystemExit("invalid RDMA protocols")
@@ -548,6 +548,34 @@ def main():
                     execution_stack_bytes=config["coroutine_stack_bytes"], ycsb_unique_keys=config["ycsb_unique_keys"],
                     campaign_config_sha256=config_fingerprint(config),
                     run=run+1, seed=cfg["seed"], range=length, bucket=bucket, zipf=config["zipf"], **row)
+    def unfinished_row(mode, point, exc):
+        """Placeholder for a protocol that cannot run at this geometry.
+
+        The case is still recorded so the matrix stays rectangular and the
+        missing point is visible instead of silently absent.
+        """
+        workload,length,cc,bucket,threads,run,policy = point
+        return dict(source_commit=commit, result_kind=kind,
+                    transport="rdma-cross-host-shared" if mode=="cross-host" else "local-no-rdma",
+                    workload=workload, index="rdma" if mode=="cross-host" else "v2",
+                    cc=cc, range=length, bucket=bucket, threads=threads,
+                    run=run+1, seed=config["seeds"][run], zipf=config["zipf"],
+                    wait_policy=policy, progress_status="unfinished",
+                    failure_reason=(type(exc).__name__+": "+str(exc)).replace("\n"," ")[:400])
+    def run_case(mode, point, label, duration=None):
+        try:
+            return execute(mode, point, label, duration), None
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            row = unfinished_row(mode, point, exc)
+            state.setdefault("unfinished_cases", []).append(
+                dict(cc=point[2], zipf=config["zipf"], threads=point[4],
+                     range=point[1], bucket=point[3], policy=point[6],
+                     reason=row["failure_reason"]))
+            state["unfinished_count"] = len(state["unfinished_cases"])
+            print("unfinished " + point[2] + " zipf=" + str(config["zipf"]) + ": " + row["failure_reason"][:160], flush=True)
+            return row, exc
     try:
         if not args.smoke:
             publish("correctness")
@@ -581,7 +609,7 @@ def main():
                         preflight.append((scan_workload,max(config["ranges"]),cc,bucket,max(config["threads"]),run,policy))
             state["preflight_expected"]=len(preflight)
             for i,point in enumerate(preflight):
-                row=execute("cross-host",point,"preflight-"+str(i),duration=args.validation_seconds if args.smoke else 10)
+                row,exc=run_case("cross-host",point,"preflight-"+str(i),duration=args.validation_seconds if args.smoke else 10)
                 state.setdefault("preflight_rows",[]).append(row)
                 state["preflight_completed"] += 1;publish("capacity-preflight")
         if args.preflight_only:
@@ -620,7 +648,7 @@ def main():
                     state["local_completed" if mode=="local" else "cross_host_completed"] += 1
                     publish(mode);continue
                 state["current_case"]=dict(mode=mode,index=index,point=point);publish(mode)
-                rows.append(execute(mode,point,label))
+                rows.append(run_case(mode,point,label)[0])
                 if rows[-1]["progress_status"]=="no-commits":state["no_progress_cases"]+=1
                 write_matrix_rows(rows,outpath,logs/"matrix.tmp")
                 state["local_completed" if mode=="local" else "cross_host_completed"] += 1

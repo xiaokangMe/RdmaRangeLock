@@ -73,6 +73,42 @@ inline bool leaf_plan(BTreeIndex& index,const TransactionTrace& txn,std::vector<
     });
     return true;
 }
+// Leaf-only strict 2PL for the compact executor. Scans hold S on every real
+// covered leaf; point writes hold X on their leaf and X on the row; point reads
+// hold IS on their leaf and S on the row. A split needs X on the leaf being
+// split, so a scan S excludes every insert into a covered leaf, and an insert X
+// excludes every scan of that leaf. Erase holds the index root guard exclusively
+// and unlinks only empty pages, so it cannot publish rows in a held leaf range.
+// Ancestor intents are unnecessary here: internal splits and root collapse
+// change neither leaf identity, leaf fences nor row membership.
+inline bool leaf_only_plan(BTreeIndex& index,const TransactionTrace& txn,
+                           std::vector<LeafSpan>& scratch,std::vector<HierarchyRequest>& plan) {
+    plan.clear();
+    auto add=[&](LockMode mode,std::uint64_t id,LockKind kind,unsigned phase) {
+        auto found=std::find_if(plan.begin(),plan.end(),[&](const HierarchyRequest& r){return r.kind==kind && r.range.StartKey==id;});
+        if(found!=plan.end()){found->mode=lock_mode_join(found->mode,mode);return;}
+        if(plan.size()==plan.capacity())throw std::runtime_error("leaf plan workspace capacity");
+        plan.push_back({mode,KeyRangeEnt::point(id),kind,phase});
+    };
+    for(const auto& op:txn.operations) {
+        const bool scan=op.kind==OperationKind::RangeRead;
+        if(scan && op.key>=op.end_key)continue;
+        const bool write=op.kind!=OperationKind::Read && !scan;
+        const auto range=scan?KeyRangeEnt::half_open(op.key,op.end_key):KeyRangeEnt::point(op.key);
+        if(!index.leaf_cover_into(range,scratch))return false;
+        const auto leaf_mode=write?LockMode::X:scan?LockMode::S:LockMode::IS;
+        // An empty tree has no physical leaf; a synthetic sentinel keeps the
+        // first insert ordered with concurrent scans of the empty predicate.
+        if(scratch.empty())add(leaf_mode,0,LockKind::Node,1);
+        else for(const auto& leaf:scratch)add(leaf_mode,leaf.id,LockKind::Node,1);
+        if(!scan)add(write?LockMode::X:LockMode::S,op.key,LockKind::Record,
+                     std::numeric_limits<unsigned>::max());
+    }
+    std::sort(plan.begin(),plan.end(),[](const HierarchyRequest& a,const HierarchyRequest& b){
+        return a.phase!=b.phase?a.phase<b.phase:a.range.StartKey<b.range.StartKey;
+    });
+    return true;
+}
 inline bool covers_hierarchy_plan(const std::vector<HierarchyRequest>& held,
                                  const std::vector<HierarchyRequest>& current) {
     for(const auto& r:current) {

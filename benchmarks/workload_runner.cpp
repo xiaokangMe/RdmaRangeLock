@@ -1,6 +1,7 @@
 #include "txn/workload.h"
 #include "txn/record_workload.h"
 #include "lock/record_lock_table.h"
+#include "lock/hierarchy_lock_table.h"
 #include "index/griffin.h"
 #include "index/rolex.h"
 #include "index/rolex_rdma.h"
@@ -508,7 +509,12 @@ int run(int argc, char** argv) {
     if (cc == "record-level-strict-2pl") cc = "record-2pl";
     if(cc=="record-2pl" && !measured){policy.max_attempts=1;policy.use_coroutines=false;measured=true;}
     const bool classic_key=cc=="next-key" || cc=="gap-lock" || cc=="prior-key";
-    if(classic_key && !measured){policy.max_attempts=1;policy.use_coroutines=false;measured=true;}
+    const bool composite_key=cc=="lomet-krl" || cc=="graefe-modes";
+    const bool key_range_protocol=classic_key || composite_key;
+    if(key_range_protocol && !measured){policy.max_attempts=1;policy.use_coroutines=false;measured=true;}
+    if(composite_key && (index_name=="rdma" || index_name=="rolex-rdma" ||
+       !policy.coordinator_host.empty() || policy.txn_state_port))
+        throw std::invalid_argument("lomet-krl/graefe-modes require the local in-process lock table");
     if(cc=="hierarchical" && !measured && !config.hierarchy_diagnostics){policy.max_attempts=1;policy.use_coroutines=false;measured=true;}
     if(cc=="hierarchical" && !policy.hierarchy_implicit_root_explicit)
         policy.hierarchy_implicit_root=policy.wait_policy!=WaitPolicy::WoundWait;
@@ -516,12 +522,13 @@ int run(int argc, char** argv) {
         policy.hierarchy_padded=policy.wait_policy!=WaitPolicy::WoundWait;
     if(policy.hierarchy_lock_table!="auto" && cc!="hierarchical")throw std::invalid_argument("hierarchy-lock-table requires local hierarchical protocol");
     if(policy.exact_lock_table!="auto" && cc!="exact-range")throw std::invalid_argument("exact-lock-table requires local exact-range");
-    if(policy.key_lock_table!="auto" && !classic_key)throw std::invalid_argument("key-lock-table requires local next-key, gap-lock or prior-key");
+    if(policy.key_lock_table!="auto" && !key_range_protocol)
+        throw std::invalid_argument("key-lock-table requires a local key-range protocol");
     if(hot_schedule && (cc!="record-2pl" || policy.use_coroutines || config.threads<2 || config.duration_seconds))
         throw std::invalid_argument("hot-schedule requires finite local record-2pl with at least two OS threads");
     if(policy.record_lock_table!="auto" && cc!="record-2pl")
         throw std::invalid_argument("record-lock-table is for local record-2pl only");
-    const std::set<std::string> protocols{"none", "record-2pl", "gap-lock", "next-key", "prior-key", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl"};
+    const std::set<std::string> protocols{"none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl"};
     if (index_name != "v1" && index_name != "v2" && index_name != "blink" && index_name != "griffin" && index_name != "rolex" && index_name != "rdma" && index_name != "rolex-rdma") throw std::invalid_argument("unknown index: " + index_name);
     if(index_name=="griffin" && cc!="griffin-pl")
         throw std::invalid_argument("index griffin requires cc griffin-pl; RDMA uses the shared remote backend");
@@ -593,7 +600,15 @@ int run(int argc, char** argv) {
     in_addr address{};
     if (::inet_pton(AF_INET, rdma_host.c_str(), &address) != 1)
         throw std::invalid_argument("rdma-host must be an IPv4 address");
-    if(deneva_insert_trace(config) && (policy.leaf_hierarchy || policy.dag_hierarchy || policy.separator_hierarchy ||
+    // The compact real-leaf executor treats every duplicate Insert as an
+    // insertion for split protection, so Deneva appends keep their leaf X.
+    const bool compact_leaf_trace=cc=="hierarchical" && policy.leaf_hierarchy &&
+        policy.hierarchy_lock_table!="generic" && index_name!="rdma" && index_name!="rolex-rdma" &&
+        policy.coordinator_host.empty() && !policy.txn_state_port &&
+        !policy.dag_hierarchy && !policy.separator_hierarchy && !policy.deneva_insert_behavior &&
+        config.threads*policy.coroutines<=HierarchyLockTable::max_contexts;
+    if(deneva_insert_trace(config) && ((policy.leaf_hierarchy && !compact_leaf_trace) ||
+        policy.dag_hierarchy || policy.separator_hierarchy ||
         policy.native_object_locks || policy.deneva_insert_behavior))
         throw std::invalid_argument("Deneva duplicate Insert supports local record/range/fixed-bucket protocols; physical hierarchy requires explicit legacy-upsert");
     if(deneva_insert_trace(config) && index_name!="v2")
@@ -701,7 +716,7 @@ int run(int argc, char** argv) {
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         record_contexts && record_contexts<=RecordLockTable::max_contexts;
     const bool compact_record=compact_supported && policy.record_lock_table!="generic";
-    const bool compact_key_supported=classic_key && index_name!="rdma" && index_name!="rolex-rdma" &&
+    const bool compact_key_supported=(classic_key || cc=="graefe-modes") && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         !policy.native_object_locks && !policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
         record_contexts && record_contexts<=RecordLockTable::max_contexts;
@@ -734,11 +749,20 @@ int run(int argc, char** argv) {
         !policy.hierarchy_escalation_threshold && !policy.hierarchy_deescalate_after && !policy.deneva_insert_behavior &&
         record_contexts && record_contexts<=64;
     const bool compact_hierarchy=compact_hierarchy_supported && policy.hierarchy_lock_table!="generic";
-    if(policy.hierarchy_lock_table=="compact" && !compact_hierarchy_supported)
+    // Real-leaf strict 2PL uses per-attempt plans because page identities move.
+    // Only the local in-process authority is supported; RDMA keeps its object path.
+    const bool compact_leaf_supported=cc=="hierarchical" && !config.hierarchy_diagnostics && index_name!="rdma" && index_name!="rolex-rdma" &&
+        policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
+        policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
+        !policy.native_object_locks && !policy.deneva_insert_behavior &&
+        !policy.hierarchy_escalation_threshold && !policy.hierarchy_deescalate_after &&
+        record_contexts && record_contexts<=HierarchyLockTable::max_contexts;
+    const bool compact_leaf=compact_leaf_supported && policy.hierarchy_lock_table!="generic";
+    if(policy.hierarchy_lock_table=="compact" && !compact_hierarchy_supported && !compact_leaf_supported)
         throw std::invalid_argument("compact hierarchy requires local fixed buckets, static modes and at most 64 contexts");
     if((!policy.hierarchy_latency || !policy.hierarchy_statistics ||
         (policy.hierarchy_implicit_root_explicit && policy.hierarchy_implicit_root) ||
-        (policy.hierarchy_padded_explicit && policy.hierarchy_padded)) && !compact_hierarchy)
+        (policy.hierarchy_padded_explicit && policy.hierarchy_padded)) && !compact_hierarchy && !compact_leaf)
         throw std::invalid_argument("hierarchy optimization controls require compact hierarchy");
     if(policy.key_lock_table=="compact" && !compact_key_supported)
         throw std::invalid_argument("compact key locks require local data/state and at most 64 contexts");
@@ -751,7 +775,8 @@ int run(int argc, char** argv) {
     if (measured) {
         const auto plain = cc.rfind("rdma-",0) == 0 ? cc.substr(5) : cc;
         policy.protocol = plain == "none" ? PolicyProtocol::None : plain == "record-2pl" ? PolicyProtocol::Record : plain == "gap-lock" ? PolicyProtocol::Gap :
-            plain == "next-key" ? PolicyProtocol::NextKey : plain == "prior-key" ? PolicyProtocol::PriorKey : plain == "predicate" ? PolicyProtocol::Predicate :
+            plain == "next-key" ? PolicyProtocol::NextKey : plain == "prior-key" ? PolicyProtocol::PriorKey : plain == "lomet-krl" ? PolicyProtocol::LometKrl :
+            plain == "graefe-modes" ? PolicyProtocol::GraefeModes : plain == "predicate" ? PolicyProtocol::Predicate :
             plain == "exact-range" ? PolicyProtocol::ExactRange : plain == "precision-lock" ? PolicyProtocol::Precision :
             plain == "griffin-pl" ? PolicyProtocol::Griffin : plain == "citron" ? PolicyProtocol::Predicate : PolicyProtocol::Hierarchy;
         if(compact_record) {
@@ -764,6 +789,12 @@ int run(int argc, char** argv) {
             stats=run_compact_precision_workload(*index,trace,policy);
         } else if(compact_exact) {
             stats=run_compact_exact_workload(*index,trace,policy);
+        } else if(compact_leaf) {
+            policy.protocol=PolicyProtocol::LeafRange;
+            // Large dense atom array: padding would multiply its footprint.
+            policy.hierarchy_padded=false;
+            policy.measurement_begin=[&]{snapshot_data();};
+            stats=run_compact_leaf_workload(*index,trace,policy);
         } else if(compact_hierarchy) {
             stats=run_compact_hierarchy_workload(*index,trace,policy);
         } else if (cc == "citron" || cc == "rdma-citron") {
@@ -969,7 +1000,7 @@ int run(int argc, char** argv) {
         std::cout << ',' << rdma_diag.txn_wait_ns;
         if (measured) {
             const auto& m=stats.policy;
-            std::cout << ",2," << wait_policy_name(policy.wait_policy) << ',' << (compact_precision?"compact-precision-state":compact_exact?"compact-exact-state":compact_hierarchy?"compact-hierarchy-state":compact_key?"compact-key-state":compact_record?"compact-record-state":policy.txn_state_port?"native-rdma-state":policy.coordinator_host.empty()?"native-local-state":"tcp-control+rdma-slots")
+            std::cout << ",2," << wait_policy_name(policy.wait_policy) << ',' << (compact_precision?"compact-precision-state":compact_exact?"compact-exact-state":compact_leaf?"compact-leaf-state":compact_hierarchy?"compact-hierarchy-state":compact_key?"compact-key-state":compact_record?"compact-record-state":policy.txn_state_port?"native-rdma-state":policy.coordinator_host.empty()?"native-local-state":"tcp-control+rdma-slots")
                 << ',' << m.logical_started << ',' << m.unfinished << ',' << m.logical_failed << ',' << m.retries << ',' << m.max_retries
                 << ',' << m.wound_aborts << ',' << m.deadline_aborts << ',' << m.retry_exhausted << ',' << m.completed_retries << ',' << m.unfinished_retries;
             for (const auto* q : {&m.successful_attempt,&m.logical_completion,&m.lock_wait,&m.lock_call,&m.release})
@@ -1043,31 +1074,31 @@ int run(int argc, char** argv) {
                   << ',' << (compact_exact?stats.policy.exact_plan_bytes:0)
                   << ',' << (compact_exact?(policy.exact_latency?1:0):1)
                   << ',' << (compact_exact?(policy.exact_statistics?1:0):1);
-        std::cout << ',' << (classic_key?(compact_key?"compact":"generic"):"not-applicable")
+        std::cout << ',' << (key_range_protocol?(compact_key?"compact":"generic"):"not-applicable")
                   << ',' << (compact_key?stats.policy.record_lock_bytes:0)
                   << ',' << (compact_key?stats.policy.record_directory_bytes:0)
                   << ',' << (compact_key?stats.policy.record_state_bytes:0)
                   << ',' << (compact_key?stats.policy.record_held_bytes:0)
                   << ',' << (compact_key?(policy.key_latency?1:0):1) << ',' << (compact_key?(policy.key_statistics?1:0):1);
-        std::cout << ',' << (cc=="hierarchical"?(compact_hierarchy?"compact":"generic"):"not-applicable")
-                  << ',' << (compact_hierarchy?stats.policy.record_lock_bytes:0)
-                  << ',' << (compact_hierarchy?stats.policy.record_state_bytes:0)
-                  << ',' << (compact_hierarchy?stats.policy.record_held_bytes:0)
+        std::cout << ',' << (cc=="hierarchical"?(compact_leaf?"compact-leaf":compact_hierarchy?"compact":"generic"):"not-applicable")
+                  << ',' << ((compact_hierarchy||compact_leaf)?stats.policy.hierarchy_lock_bytes:0)
+                  << ',' << ((compact_hierarchy||compact_leaf)?stats.policy.hierarchy_state_bytes:0)
+                  << ',' << ((compact_hierarchy||compact_leaf)?stats.policy.record_held_bytes:0)
                   << ',' << stats.policy.hierarchy_lease_bytes << ',' << stats.policy.hierarchy_plan_bytes
                   << ',' << stats.policy.hierarchy_cas_retries << ',' << (compact_hierarchy && policy.hierarchy_implicit_root?1:0)
                   << ',' << (compact_hierarchy && policy.hierarchy_padded?1:0)
-                  << ',' << (compact_hierarchy?(policy.hierarchy_latency?1:0):1)
-                  << ',' << (compact_hierarchy?(policy.hierarchy_statistics?1:0):1);
-        std::cout << ',' << ((compact_record || compact_key || compact_exact || compact_precision || compact_hierarchy)?policy.retry_backoff:"not-applicable")
+                  << ',' << ((compact_hierarchy||compact_leaf)?(policy.hierarchy_latency?1:0):1)
+                  << ',' << ((compact_hierarchy||compact_leaf)?(policy.hierarchy_statistics?1:0):1);
+        std::cout << ',' << ((compact_record || compact_key || compact_exact || compact_precision || compact_hierarchy || compact_leaf)?policy.retry_backoff:"not-applicable")
                   << ',' << stats.policy.retry_backoff_count << ',' << stats.policy.retry_backoff_ns
                   << ',' << stats.policy.committed_read_only << ',' << stats.policy.committed_with_writes;
         std::cout << '\n';
     } else {
-        if(cc=="hierarchical")std::cout<<"hierarchy_lock_table="<<(compact_hierarchy?"compact":"generic")
-            <<",hierarchy_lock_bytes="<<(compact_hierarchy?stats.policy.record_lock_bytes:0)
+        if(cc=="hierarchical")std::cout<<"hierarchy_lock_table="<<(compact_leaf?"compact-leaf":compact_hierarchy?"compact":"generic")
+            <<",hierarchy_lock_bytes="<<((compact_hierarchy||compact_leaf)?stats.policy.hierarchy_lock_bytes:0)
             <<",hierarchy_lease_bytes="<<stats.policy.hierarchy_lease_bytes
             <<",hierarchy_implicit_root="<<policy.hierarchy_implicit_root<<",hierarchy_padded="<<policy.hierarchy_padded<<"\n";
-        if(classic_key)std::cout<<"key_lock_table="<<(compact_key?"compact":"generic")
+        if(key_range_protocol)std::cout<<"key_lock_table="<<(compact_key?"compact":"generic")
             <<",key_lock_bytes="<<(compact_key?stats.policy.record_lock_bytes:0)
             <<",key_directory_bytes="<<(compact_key?stats.policy.record_directory_bytes:0)
             <<",key_held_capacity_bytes="<<(compact_key?stats.policy.record_held_bytes:0)

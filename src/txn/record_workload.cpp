@@ -6,6 +6,7 @@
 #include "compact_hierarchy_plan.h"
 #include "compact_exact_plan.h"
 #include "key_range_plan.h"
+#include "leaf_hierarchy.h"
 #include "txn/coroutine.h"
 #include <atomic>
 #include <condition_variable>
@@ -26,6 +27,9 @@ struct Worker {
 
 template<WaitPolicy Policy,bool Profile,bool Statistics,PolicyProtocol Protocol=PolicyProtocol::Record>
 RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const PolicyRunConfig& cfg) {
+    constexpr bool Leaf=Protocol==PolicyProtocol::LeafRange;
+    constexpr bool TreeTable=Protocol==PolicyProtocol::Hierarchy || Leaf;
+    constexpr std::size_t leaf_atoms=1u<<18;
     const auto total=trace.transactions().size();
     if(!total)return {};
     if(cfg.retry_backoff!="off" && cfg.retry_backoff!="adaptive")throw std::invalid_argument("retry-backoff must be off or adaptive");
@@ -39,7 +43,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
        cfg.coroutine_stack_bytes<65536 || cfg.coroutine_stack_bytes>16777216 || cfg.warmup_seconds>600000 ||
        (!cfg.use_coroutines && cfg.coroutines!=1) || cfg.txn_state_port || !cfg.coordinator_host.empty() ||
        cfg.shared_local_state || cfg.native_object_locks || cfg.deneva_insert_behavior ||
-       cfg.leaf_hierarchy || cfg.dag_hierarchy || cfg.separator_hierarchy ||
+       cfg.leaf_hierarchy!=Leaf || cfg.dag_hierarchy || cfg.separator_hierarchy ||
        cfg.hierarchy_escalation_threshold || cfg.hierarchy_deescalate_after)
         throw std::invalid_argument("invalid compact record execution configuration");
     if(!Profile && !cfg.histogram_path.empty())throw std::invalid_argument("record latency disabled with histogram output");
@@ -67,6 +71,13 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
     if constexpr(Protocol==PolicyProtocol::Hierarchy) {
         hierarchy_plans=std::make_unique<detail::CompactHierarchyPlans>(trace,cfg.hierarchy_implicit_root);
         hierarchy=std::make_unique<HierarchyLockTable>(hierarchy_plans->nodes,count,Policy,cfg.hierarchy_padded);
+    } else if constexpr(Leaf) {
+        // Real leaves are named by physical page identity. Identities are dense
+        // and grow with splits; the fixed atom array is a hash into it, so an
+        // exhausted range can only add false conflicts, never miss one.
+        hierarchy=std::make_unique<HierarchyLockTable>(leaf_atoms,count,Policy,false);
+        records=std::make_unique<RecordLockTable>(trace.config().key_count,std::move(sparse),count,
+                                                 workload_key_scale(trace.config()));
     } else if constexpr(Protocol==PolicyProtocol::ExactRange) {
         exact_plans=std::make_unique<detail::CompactExactPlans>(trace);
         records=std::make_unique<RecordLockTable>(exact_plans->nodes,std::vector<idx_key_t>{},count);
@@ -89,10 +100,10 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
         }
         classic=std::make_unique<ClassicLockTable>(std::move(coordinates),count,Protocol);
     }
-    using Authority=std::conditional_t<Protocol==PolicyProtocol::Hierarchy,HierarchyLockTable,RecordLockTable>;
+    using Authority=std::conditional_t<TreeTable,HierarchyLockTable,RecordLockTable>;
     using Client=typename Authority::Client;
     Authority& table=[&]()->Authority& {
-        if constexpr(Protocol==PolicyProtocol::Hierarchy)return *hierarchy;
+        if constexpr(TreeTable)return *hierarchy;
         else return classic?classic->authority():*records;
     }();
     std::size_t held_budget=0;
@@ -111,6 +122,9 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
     if constexpr(Protocol==PolicyProtocol::ExactRange)held_budget=std::min(cfg.lock_budget,exact_plans->max_locks);
     std::vector<std::unique_ptr<Client>> clients;
     for(std::size_t w=0;w<count;++w)clients.emplace_back(new Client(table,w,held_budget));
+    std::vector<std::unique_ptr<RecordLockTable::Client>> record_clients;
+    if constexpr(Leaf)for(std::size_t w=0;w<count;++w)
+        record_clients.emplace_back(new RecordLockTable::Client(*records,w,std::max<std::size_t>(maxops,1)));
     std::vector<Worker> parts(count);
     if constexpr(Profile)for(auto& part:parts) {
         part.attempt=std::make_unique<LatencyHistogram>();part.logical=std::make_unique<LatencyHistogram>();
@@ -125,7 +139,8 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
     // Keep a tiny attempt-local list of successfully protected scan queries.
     std::vector<std::vector<std::pair<idx_key_t,idx_key_t>>> protected_scans;
     std::vector<std::vector<Operation>> scan_fragments;
-    if constexpr(Protocol==PolicyProtocol::NextKey || Protocol==PolicyProtocol::PriorKey || Protocol==PolicyProtocol::Gap) {
+    if constexpr(Protocol==PolicyProtocol::NextKey || Protocol==PolicyProtocol::PriorKey ||
+                 Protocol==PolicyProtocol::Gap || Protocol==PolicyProtocol::GraefeModes) {
         protected_scans.resize(count);
         for(auto& v:protected_scans)v.reserve(maxops);
         scan_fragments.resize(count);
@@ -134,7 +149,21 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
     for(auto& v:writes)v.reserve(maxops);
     for(auto& v:scans)v.reserve(trace.config().range_length);
     for(auto& v:rechecks)v.reserve(trace.config().range_length);
-    if constexpr(Protocol!=PolicyProtocol::Record && Protocol!=PolicyProtocol::Hierarchy && Protocol!=PolicyProtocol::ExactRange)for(std::size_t w=0;w<count;++w) {
+    std::vector<std::vector<LeafSpan>> leaf_scratch;
+    std::vector<std::vector<detail::HierarchyRequest>> leaf_plans,leaf_checks;
+    if constexpr(Leaf) {
+        const auto scan_capacity=trace.config().range_length;
+        if(scan_capacity>SIZE_MAX/64-2 || (maxops && 64*(scan_capacity+2)>SIZE_MAX/maxops))
+            throw std::invalid_argument("leaf plan workspace overflow");
+        const auto capacity=std::max<std::size_t>(cfg.lock_budget+1,maxops*64*(scan_capacity+2)+1);
+        leaf_scratch.resize(count);leaf_plans.resize(count);leaf_checks.resize(count);
+        for(std::size_t w=0;w<count;++w) {
+            leaf_scratch[w].reserve(64*(scan_capacity+2));
+            leaf_plans[w].reserve(capacity);leaf_checks[w].reserve(capacity);
+        }
+    }
+    if constexpr(Protocol!=PolicyProtocol::Record && Protocol!=PolicyProtocol::Hierarchy &&
+                 Protocol!=PolicyProtocol::ExactRange && !Leaf)for(std::size_t w=0;w<count;++w) {
         before[w].keys.reserve(trace.config().range_length);
         after[w].keys.reserve(trace.config().range_length);
         key_plans[w].reserve(2*trace.config().range_length+8);
@@ -153,6 +182,29 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
     auto work=[&](std::size_t worker) {
         auto& p=parts[worker];auto& s=p.stats;auto& m=s.policy;
         auto& client=*clients[worker];auto& pending=writes[worker];
+        RecordLockTable::Client* record_client=nullptr;
+        if constexpr(Leaf)record_client=record_clients[worker].get();
+        // A leaf transaction owns state in both tables; every lifecycle step
+        // must complete on both before data can become visible.
+        auto txn_check=[&]() -> TxnResult {
+            auto result=client.check();
+            if constexpr(Leaf)if(result==TxnResult::Ok)result=record_client->check();
+            return result;
+        };
+        auto txn_prepare=[&]() -> TxnResult {
+            auto result=client.template prepare_commit<Policy>();
+            if constexpr(Leaf)if(result==TxnResult::Ok)result=record_client->template prepare_commit<Policy>();
+            return result;
+        };
+        auto txn_finish=[&] {
+            if constexpr(Leaf)record_client->finish();
+            client.finish();
+        };
+        auto txn_capacity=[&] {
+            bool aborted=client.capacity_abort();
+            if constexpr(Leaf)aborted=record_client->capacity_abort()||aborted;
+            return aborted;
+        };
         detail::RetryBackoff backoff(worker,cfg.retry_backoff=="adaptive",
             Protocol==PolicyProtocol::Hierarchy && Policy==WaitPolicy::NoWait?6:2);
         bool arrived=false,active_attempt=false;
@@ -170,7 +222,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
                     if(logical_start>=deadline)break;
                     ++m.logical_started;
                     const auto& txn=trace.transactions()[i%total];
-                    std::uint64_t age=0,retries=0;
+                    std::uint64_t age=0,record_age=0,retries=0;
                     bool completed=false,hard=false,attempted=false;
                     for(std::uint64_t attempt=0;attempt<cfg.max_attempts && !stopped.load(std::memory_order_relaxed);++attempt) {
                         const auto attempt_start=Clock::now();
@@ -181,7 +233,17 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
                         if(timed)budget=std::min<std::uint64_t>(budget,ns(deadline-attempt_start));
                         // No-wait never compares transaction ages. Avoid the
                         // shared age cache line in the specialized key path.
-                        const auto begun=[&] {
+                        const auto begun=[&]() -> PolicyReply {
+                            if constexpr(Leaf) {
+                                // Each authority assigns its own first age; the
+                                // same value is reused on every retry attempt.
+                                const auto first=record_client->begin(record_age,budget);
+                                if(first.result!=TxnResult::Ok)return first;
+                                record_age=first.age;
+                                const auto second=client.begin(age,budget);
+                                if(second.result!=TxnResult::Ok){record_client->finish();return second;}
+                                return second;
+                            }
                             if constexpr(Protocol!=PolicyProtocol::Record && Policy==WaitPolicy::NoWait)
                                 return client.begin_unordered(budget);
                             else return client.begin(age,budget);
@@ -191,7 +253,8 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
                         const auto attempt_deadline=std::min(client.deadline(),deadline);
                         TxnResult outcome=TxnResult::Ok;
                         pending.clear();
-                        if constexpr(Protocol==PolicyProtocol::NextKey || Protocol==PolicyProtocol::PriorKey || Protocol==PolicyProtocol::Gap)
+                        if constexpr(Protocol==PolicyProtocol::NextKey || Protocol==PolicyProtocol::PriorKey ||
+                                     Protocol==PolicyProtocol::Gap || Protocol==PolicyProtocol::GraefeModes)
                             protected_scans[worker].clear();
                         auto own_write=[&](idx_key_t key)->const IndexMutation* {
                             for(auto it=pending.rbegin();it!=pending.rend();++it)if(it->key==key)return &*it;
@@ -234,15 +297,45 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
                             }
                             if constexpr(Profile)p.call->add(ns(Clock::now()-lock_start));
                         }
+                        if constexpr(Leaf) {
+                            Clock::time_point lock_start;if constexpr(Profile)lock_start=Clock::now();
+                            auto& plan=leaf_plans[worker];auto& check=leaf_checks[worker];
+                            if(!detail::leaf_only_plan(index,txn,leaf_scratch[worker],plan))outcome=TxnResult::Error;
+                            else {
+                                unsigned acquired=0;
+                                for(const auto& request:plan) {
+                                    if((acquired++&31)==0){outcome=txn_check();if(outcome!=TxnResult::Ok)break;}
+                                    if constexpr(Statistics)++s.lock_acquires;
+                                    if(request.kind==LockKind::Record) {
+                                        auto* atom=records->locate(request.range.StartKey);
+                                        if(!atom){outcome=TxnResult::Error;break;}
+                                        const auto reply=record_client->template acquire<Policy>(*atom,request.mode);
+                                        outcome=reply.result;
+                                        if constexpr(Profile)if(reply.wait_ns)p.wait->add(reply.wait_ns);
+                                    } else {
+                                        const auto reply=client.template acquire<Policy>(
+                                            static_cast<std::size_t>(request.range.StartKey%leaf_atoms),request.mode);
+                                        outcome=reply.result;
+                                        if constexpr(Profile)if(reply.wait_ns)p.wait->add(reply.wait_ns);
+                                    }
+                                    if(outcome!=TxnResult::Ok)break;
+                                }
+                                if(outcome==TxnResult::Ok) {
+                                    if(!detail::leaf_only_plan(index,txn,leaf_scratch[worker],check))outcome=TxnResult::Error;
+                                    else if(!detail::covers_hierarchy_plan(plan,check))outcome=TxnResult::Conflict;
+                                }
+                            }
+                            if constexpr(Profile)p.call->add(ns(Clock::now()-lock_start));
+                        }
                         for(const auto& op:txn.operations) {
                             if(outcome!=TxnResult::Ok)break;
                             const auto call_start=Clock::now();
                             if(call_start>=attempt_deadline){outcome=TxnResult::Deadline;break;}
                             if constexpr(Policy==WaitPolicy::WoundWait) {
-                                outcome=client.check();if(outcome!=TxnResult::Ok)break;
+                                outcome=txn_check();if(outcome!=TxnResult::Ok)break;
                             }
                             if constexpr(Statistics)++s.operations;
-                            if constexpr(Protocol==PolicyProtocol::Hierarchy || Protocol==PolicyProtocol::ExactRange) {
+                            if constexpr(Protocol==PolicyProtocol::Hierarchy || Protocol==PolicyProtocol::ExactRange || Leaf) {
                                 // ExactRange prelocks the exact interval partition;
                                 // Hierarchy prelocks covering buckets. Both protect empty gaps.
                                 // The preacquired bucket S/SIX protects scan
@@ -435,7 +528,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
                                 }
                             }
                         }
-                        if(outcome==TxnResult::Ok)outcome=client.template prepare_commit<Policy>();
+                        if(outcome==TxnResult::Ok)outcome=txn_prepare();
                         if(outcome==TxnResult::Ok && !pending.empty()) {
                             if(!index.healthy())throw std::runtime_error("data backend unhealthy before record commit");
                             const auto rc=index.apply_batch(pending);
@@ -444,9 +537,9 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
                         }
                         Clock::time_point release_start;
                         if constexpr(Profile)release_start=Clock::now();
-                        client.finish();active_attempt=false;
+                        txn_finish();active_attempt=false;
                         if constexpr(Profile)p.release->add(ns(Clock::now()-release_start));
-                        if(client.capacity_abort())++s.lock_capacity_aborts;
+                        if(txn_capacity())++s.lock_capacity_aborts;
                         if(outcome==TxnResult::Error){++s.lock_errors;++s.failed_transactions;hard=true;stopped=true;break;}
                         if(outcome==TxnResult::Ok) {
                             ++s.committed;completed=true;
@@ -459,7 +552,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
                         if(outcome==TxnResult::Wounded)++m.wound_aborts;
                         if(outcome==TxnResult::Deadline)++m.deadline_aborts;
                         if(attempt+1==cfg.max_attempts)++m.retry_exhausted;
-                        else if(!client.capacity_abort()) {
+                        else if(!txn_capacity()) {
                             // finish() above has released every lock. A failed
                             // context must not immediately attack the winner.
                             const auto paused=backoff.pause(attempt+1,deadline);
@@ -478,7 +571,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
             if(warmup) {
                 run_phase();const auto warm_stats=s;
                 p.stats=RunStats{};
-                if constexpr(Protocol==PolicyProtocol::Hierarchy)client.reset_metrics();
+                if constexpr(TreeTable)client.reset_metrics();
                 if constexpr(Profile) {
                     *p.attempt=LatencyHistogram{};*p.logical=LatencyHistogram{};
                     *p.wait=LatencyHistogram{};*p.call=LatencyHistogram{};*p.release=LatencyHistogram{};
@@ -491,7 +584,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
             if(!timed)cursor=worker;
             run_phase();
         } catch(const std::exception&) {
-            table.poison();stopped=true;++s.index_errors;
+            table.poison();if constexpr(Leaf)records->poison();stopped=true;++s.index_errors;
             if(active_attempt){++s.failed_transactions;++m.logical_failed;}
             if(!arrived){arrived=true;arrive(1);}
             if(warmup && phase.load()<2)arrive(2);
@@ -546,11 +639,20 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
     if(exact_plans)pm.exact_plan_bytes=exact_plans->plan_bytes;
     pm.record_state_bytes=table.state_bytes();
     for(const auto& client:clients)pm.record_held_bytes+=client->held_bytes();
-    if constexpr(Protocol==PolicyProtocol::Hierarchy) {
-        pm.hierarchy_lease_bytes=table.lease_bytes();pm.hierarchy_plan_bytes=hierarchy_plans->plan_bytes;
+    if constexpr(TreeTable) {
+        pm.hierarchy_lease_bytes=table.lease_bytes();
+        pm.hierarchy_lock_bytes=table.lock_bytes();pm.hierarchy_state_bytes=table.state_bytes();
+        if constexpr(Protocol==PolicyProtocol::Hierarchy)pm.hierarchy_plan_bytes=hierarchy_plans->plan_bytes;
         for(const auto& client:clients)pm.hierarchy_cas_retries+=client->cas_retries();
     }
+    if constexpr(Leaf) {
+        pm.record_lock_bytes=records->lock_bytes();pm.record_directory_bytes=records->directory_bytes();
+        pm.record_state_bytes=records->state_bytes();
+        for(const auto& client:record_clients)pm.record_held_bytes+=client->held_bytes();
+        for(const auto& client:clients)pm.record_held_bytes+=client->held_bytes();
+    }
     if(!table.empty() && table.healthy())++result.lock_release_failures;
+    if constexpr(Leaf)if(!records->empty() && records->healthy())++result.lock_release_failures;
     pm.warmup_elapsed_ns=warmup_elapsed;
     for(const auto& scheduler:schedulers)pm.coroutine_switches+=scheduler->switches();
     LatencyHistogram attempt,logical,wait,call,release;
@@ -630,6 +732,7 @@ RunStats run_compact_key_workload(BTreeIndex& index,const WorkloadTrace& trace,c
         CASE(PolicyProtocol::NextKey);
         CASE(PolicyProtocol::Gap);
         CASE(PolicyProtocol::PriorKey);
+        CASE(PolicyProtocol::GraefeModes);
         default:break;
     }
 #undef CASE
@@ -657,5 +760,16 @@ RunStats run_compact_hierarchy_workload(BTreeIndex& index,const WorkloadTrace& t
     }
 #undef RUN_H
     throw std::invalid_argument("invalid hierarchy wait policy");
+}
+RunStats run_compact_leaf_workload(BTreeIndex& index,const WorkloadTrace& trace,const PolicyRunConfig& cfg) {
+#define RUN_L(P) return cfg.hierarchy_latency ? (cfg.hierarchy_statistics ? run_record_impl<P,true,true,PolicyProtocol::LeafRange>(index,trace,cfg) : run_record_impl<P,true,false,PolicyProtocol::LeafRange>(index,trace,cfg)) : \
+    (cfg.hierarchy_statistics ? run_record_impl<P,false,true,PolicyProtocol::LeafRange>(index,trace,cfg) : run_record_impl<P,false,false,PolicyProtocol::LeafRange>(index,trace,cfg))
+    switch(cfg.wait_policy) {
+        case WaitPolicy::NoWait:RUN_L(WaitPolicy::NoWait);
+        case WaitPolicy::WaitDie:RUN_L(WaitPolicy::WaitDie);
+        case WaitPolicy::WoundWait:RUN_L(WaitPolicy::WoundWait);
+    }
+#undef RUN_L
+    throw std::invalid_argument("invalid leaf wait policy");
 }
 } // namespace rrl

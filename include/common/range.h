@@ -100,6 +100,10 @@ inline bool valid_precision_request(LockMode mode, LockKind kind, const KeyRange
     return true;
 }
 
+struct RangeLock;
+inline bool lomet_lock_conflict(const RangeLock& lhs, const RangeLock& rhs);
+inline bool graefe_lock_conflict(const RangeLock& lhs, const RangeLock& rhs);
+
 struct RangeLock {
     txnid_t txn_id{0};
     LockMode mode{LockMode::S};
@@ -113,6 +117,18 @@ struct RangeLock {
     // LockKind labels for non-Node locks do not isolate conflict namespaces.
     bool conflicts(const RangeLock& other) const {
         if(txn_id==other.txn_id)return false;
+        if(kind==LockKind::LometKeyRange || other.kind==LockKind::LometKeyRange) {
+            if(kind!=other.kind)return true;
+            return lomet_lock_conflict(*this,other);
+        }
+        if(kind==LockKind::GraefeKeyRange || other.kind==LockKind::GraefeKeyRange) {
+            if(kind!=other.kind)return true;
+            return graefe_lock_conflict(*this,other);
+        }
+        // Shared/shared never conflicts in any mode table or lock kind.
+        // This is the dominant pair in scan-heavy workloads; skipping the
+        // interval overlap test here keeps the shard scan cheap.
+        if(mode==LockMode::S && other.mode==LockMode::S)return false;
         const auto predicate=[](LockKind k) {
             return k==LockKind::PrecisionPredicate || k==LockKind::GriffinPredicate;
         };
@@ -167,5 +183,66 @@ struct RangeLock {
         return true;
     }
 };
+
+// Composite key-range lock conflicts. Each lock carries one resource range
+// whose geometry is interpreted by the lock kind:
+//  - Lomet: the range is the KRL (k_{i-1}, k_i]; the key component is k_i.
+//  - Graefe: key-only modes use a point, gap-only modes use the open gap,
+//    full modes use [k, next(k)) with the gap part (k, next(k)).
+inline bool lomet_lock_conflict(const RangeLock& lhs, const RangeLock& rhs) {
+    // Identical self-compatible modes: the scan/shared-intention pairs that
+    // dominate a scan-heavy shard. They need no component or overlap work.
+    if(lhs.mode==rhs.mode) {
+        switch(lhs.mode) {
+        case LockMode::LometIS_S:
+        case LockMode::LometIIn_N:
+        case LockMode::LometID_N:
+        case LockMode::LometS_N:
+        case LockMode::LometSIX_N:
+            return false;
+        default:
+            break;
+        }
+    }
+    const auto a=lomet_mode_parts(lhs.mode), b=lomet_mode_parts(rhs.mode);
+    if(!lomet_range_compatible(a.range,b.range) && lhs.range.overlaps(rhs.range))
+        return true;
+    const auto key_a=lomet_effective_key(a), key_b=lomet_effective_key(b);
+    if((key_a==LockComponent::Exclusive || key_b==LockComponent::Exclusive) &&
+       lhs.range.has_end && rhs.range.has_end &&
+       lhs.range.EndKey==rhs.range.EndKey &&
+       lock_component_conflicts(key_a,key_b))
+        return true;
+    return false;
+}
+inline KeyRangeEnt graefe_gap_range(const RangeLock& lock) {
+    KeyRangeEnt gap=lock.range;
+    // Full modes cover the key plus the following gap; exclude the key so a
+    // gap lock and a key lock are independent, as in Figure 8.
+    if(graefe_key_component(lock.mode)!=LockComponent::None && gap.has_start)
+        gap.start_bound=Bound::Open;
+    return gap;
+}
+inline bool graefe_lock_conflict(const RangeLock& lhs, const RangeLock& rhs) {
+    // N, SS, NS and SN contain no exclusive component, so every pair among
+    // them is compatible. Scan-heavy workloads hit this path on every pair.
+    const auto shared_only=[](LockMode mode) {
+        return mode==LockMode::GraefeN || mode==LockMode::GraefeS ||
+               mode==LockMode::GraefeNS || mode==LockMode::GraefeSN;
+    };
+    if(shared_only(lhs.mode) && shared_only(rhs.mode))return false;
+    const auto key_a=graefe_key_component(lhs.mode), key_b=graefe_key_component(rhs.mode);
+    if((key_a==LockComponent::Exclusive || key_b==LockComponent::Exclusive) &&
+       lhs.range.has_start && rhs.range.has_start &&
+       lhs.range.StartKey==rhs.range.StartKey &&
+       lock_component_conflicts(key_a,key_b))
+        return true;
+    const auto gap_a=graefe_gap_component(lhs.mode), gap_b=graefe_gap_component(rhs.mode);
+    if((gap_a==LockComponent::Exclusive || gap_b==LockComponent::Exclusive) &&
+       graefe_gap_range(lhs).overlaps(graefe_gap_range(rhs)) &&
+       lock_component_conflicts(gap_a,gap_b))
+        return true;
+    return false;
+}
 
 }  // namespace rrl

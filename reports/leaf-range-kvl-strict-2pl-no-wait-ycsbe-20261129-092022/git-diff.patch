@@ -1,0 +1,1663 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 225070c..59b1031 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -519,3 +519,26 @@ set_tests_properties(rrl_aries_kvl_test PROPERTIES TIMEOUT 90)
+ add_executable(rrl_aries_kvl_runner benchmarks/aries_kvl_runner.cpp)
+ target_link_libraries(rrl_aries_kvl_runner PRIVATE rrl_aries_kvl)
+ target_compile_options(rrl_aries_kvl_runner PRIVATE -Wall -Wextra -Wpedantic)
++
++# Leaf-granularity range-lock KVL implementation (pgm_deneva_backup port).
++add_library(rrl_leaf_range_kvl STATIC src/index/leaf_range_kvl.cpp)
++target_include_directories(rrl_leaf_range_kvl PUBLIC ${CMAKE_SOURCE_DIR}/include)
++target_compile_options(rrl_leaf_range_kvl PRIVATE -Wall -Wextra -Wpedantic)
++target_link_libraries(rrl_leaf_range_kvl PUBLIC pthread)
++
++add_executable(rrl_leaf_range_kvl_test test/leaf_range_kvl_test.cpp)
++target_link_libraries(rrl_leaf_range_kvl_test PRIVATE rrl_leaf_range_kvl)
++target_compile_options(rrl_leaf_range_kvl_test PRIVATE -Wall -Wextra -Wpedantic)
++add_test(NAME rrl_leaf_range_kvl_test COMMAND rrl_leaf_range_kvl_test)
++set_tests_properties(rrl_leaf_range_kvl_test PROPERTIES TIMEOUT 120)
++
++add_executable(rrl_leaf_range_kvl_runner benchmarks/leaf_range_kvl_runner.cpp)
++target_link_libraries(rrl_leaf_range_kvl_runner PRIVATE rrl_leaf_range_kvl)
++target_compile_options(rrl_leaf_range_kvl_runner PRIVATE -Wall -Wextra -Wpedantic)
++
++# Lomet VLDB 1993 KRL modes and Graefe TODS 2010 orthogonal key/gap modes.
++add_executable(rrl_composite_range_test test/composite_range_test.cpp)
++target_link_libraries(rrl_composite_range_test PRIVATE rrl_lock rrl_index_latch)
++target_compile_options(rrl_composite_range_test PRIVATE -Wall -Wextra -Wpedantic)
++add_test(NAME rrl_composite_range_test COMMAND rrl_composite_range_test)
++set_tests_properties(rrl_composite_range_test PROPERTIES TIMEOUT 60)
+diff --git a/benchmarks/workload_runner.cpp b/benchmarks/workload_runner.cpp
+index ec152ee..d69f1d6 100644
+--- a/benchmarks/workload_runner.cpp
++++ b/benchmarks/workload_runner.cpp
+@@ -1,6 +1,7 @@
+ #include "txn/workload.h"
+ #include "txn/record_workload.h"
+ #include "lock/record_lock_table.h"
++#include "lock/hierarchy_lock_table.h"
+ #include "index/griffin.h"
+ #include "index/rolex.h"
+ #include "index/rolex_rdma.h"
+@@ -508,7 +509,12 @@ int run(int argc, char** argv) {
+     if (cc == "record-level-strict-2pl") cc = "record-2pl";
+     if(cc=="record-2pl" && !measured){policy.max_attempts=1;policy.use_coroutines=false;measured=true;}
+     const bool classic_key=cc=="next-key" || cc=="gap-lock" || cc=="prior-key";
+-    if(classic_key && !measured){policy.max_attempts=1;policy.use_coroutines=false;measured=true;}
++    const bool composite_key=cc=="lomet-krl" || cc=="graefe-modes";
++    const bool key_range_protocol=classic_key || composite_key;
++    if(key_range_protocol && !measured){policy.max_attempts=1;policy.use_coroutines=false;measured=true;}
++    if(composite_key && (index_name=="rdma" || index_name=="rolex-rdma" ||
++       !policy.coordinator_host.empty() || policy.txn_state_port))
++        throw std::invalid_argument("lomet-krl/graefe-modes require the local in-process lock table");
+     if(cc=="hierarchical" && !measured && !config.hierarchy_diagnostics){policy.max_attempts=1;policy.use_coroutines=false;measured=true;}
+     if(cc=="hierarchical" && !policy.hierarchy_implicit_root_explicit)
+         policy.hierarchy_implicit_root=policy.wait_policy!=WaitPolicy::WoundWait;
+@@ -516,12 +522,13 @@ int run(int argc, char** argv) {
+         policy.hierarchy_padded=policy.wait_policy!=WaitPolicy::WoundWait;
+     if(policy.hierarchy_lock_table!="auto" && cc!="hierarchical")throw std::invalid_argument("hierarchy-lock-table requires local hierarchical protocol");
+     if(policy.exact_lock_table!="auto" && cc!="exact-range")throw std::invalid_argument("exact-lock-table requires local exact-range");
+-    if(policy.key_lock_table!="auto" && !classic_key)throw std::invalid_argument("key-lock-table requires local next-key, gap-lock or prior-key");
++    if(policy.key_lock_table!="auto" && !key_range_protocol)
++        throw std::invalid_argument("key-lock-table requires a local key-range protocol");
+     if(hot_schedule && (cc!="record-2pl" || policy.use_coroutines || config.threads<2 || config.duration_seconds))
+         throw std::invalid_argument("hot-schedule requires finite local record-2pl with at least two OS threads");
+     if(policy.record_lock_table!="auto" && cc!="record-2pl")
+         throw std::invalid_argument("record-lock-table is for local record-2pl only");
+-    const std::set<std::string> protocols{"none", "record-2pl", "gap-lock", "next-key", "prior-key", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl"};
++    const std::set<std::string> protocols{"none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl"};
+     if (index_name != "v1" && index_name != "v2" && index_name != "blink" && index_name != "griffin" && index_name != "rolex" && index_name != "rdma" && index_name != "rolex-rdma") throw std::invalid_argument("unknown index: " + index_name);
+     if(index_name=="griffin" && cc!="griffin-pl")
+         throw std::invalid_argument("index griffin requires cc griffin-pl; RDMA uses the shared remote backend");
+@@ -593,7 +600,15 @@ int run(int argc, char** argv) {
+     in_addr address{};
+     if (::inet_pton(AF_INET, rdma_host.c_str(), &address) != 1)
+         throw std::invalid_argument("rdma-host must be an IPv4 address");
+-    if(deneva_insert_trace(config) && (policy.leaf_hierarchy || policy.dag_hierarchy || policy.separator_hierarchy ||
++    // The compact real-leaf executor treats every duplicate Insert as an
++    // insertion for split protection, so Deneva appends keep their leaf X.
++    const bool compact_leaf_trace=cc=="hierarchical" && policy.leaf_hierarchy &&
++        policy.hierarchy_lock_table!="generic" && index_name!="rdma" && index_name!="rolex-rdma" &&
++        policy.coordinator_host.empty() && !policy.txn_state_port &&
++        !policy.dag_hierarchy && !policy.separator_hierarchy && !policy.deneva_insert_behavior &&
++        config.threads*policy.coroutines<=HierarchyLockTable::max_contexts;
++    if(deneva_insert_trace(config) && ((policy.leaf_hierarchy && !compact_leaf_trace) ||
++        policy.dag_hierarchy || policy.separator_hierarchy ||
+         policy.native_object_locks || policy.deneva_insert_behavior))
+         throw std::invalid_argument("Deneva duplicate Insert supports local record/range/fixed-bucket protocols; physical hierarchy requires explicit legacy-upsert");
+     if(deneva_insert_trace(config) && index_name!="v2")
+@@ -701,7 +716,7 @@ int run(int argc, char** argv) {
+         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
+         record_contexts && record_contexts<=RecordLockTable::max_contexts;
+     const bool compact_record=compact_supported && policy.record_lock_table!="generic";
+-    const bool compact_key_supported=classic_key && index_name!="rdma" && index_name!="rolex-rdma" &&
++    const bool compact_key_supported=(classic_key || cc=="graefe-modes") && index_name!="rdma" && index_name!="rolex-rdma" &&
+         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
+         !policy.native_object_locks && !policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
+         record_contexts && record_contexts<=RecordLockTable::max_contexts;
+@@ -734,11 +749,20 @@ int run(int argc, char** argv) {
+         !policy.hierarchy_escalation_threshold && !policy.hierarchy_deescalate_after && !policy.deneva_insert_behavior &&
+         record_contexts && record_contexts<=64;
+     const bool compact_hierarchy=compact_hierarchy_supported && policy.hierarchy_lock_table!="generic";
+-    if(policy.hierarchy_lock_table=="compact" && !compact_hierarchy_supported)
++    // Real-leaf strict 2PL uses per-attempt plans because page identities move.
++    // Only the local in-process authority is supported; RDMA keeps its object path.
++    const bool compact_leaf_supported=cc=="hierarchical" && !config.hierarchy_diagnostics && index_name!="rdma" && index_name!="rolex-rdma" &&
++        policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
++        policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
++        !policy.native_object_locks && !policy.deneva_insert_behavior &&
++        !policy.hierarchy_escalation_threshold && !policy.hierarchy_deescalate_after &&
++        record_contexts && record_contexts<=HierarchyLockTable::max_contexts;
++    const bool compact_leaf=compact_leaf_supported && policy.hierarchy_lock_table!="generic";
++    if(policy.hierarchy_lock_table=="compact" && !compact_hierarchy_supported && !compact_leaf_supported)
+         throw std::invalid_argument("compact hierarchy requires local fixed buckets, static modes and at most 64 contexts");
+     if((!policy.hierarchy_latency || !policy.hierarchy_statistics ||
+         (policy.hierarchy_implicit_root_explicit && policy.hierarchy_implicit_root) ||
+-        (policy.hierarchy_padded_explicit && policy.hierarchy_padded)) && !compact_hierarchy)
++        (policy.hierarchy_padded_explicit && policy.hierarchy_padded)) && !compact_hierarchy && !compact_leaf)
+         throw std::invalid_argument("hierarchy optimization controls require compact hierarchy");
+     if(policy.key_lock_table=="compact" && !compact_key_supported)
+         throw std::invalid_argument("compact key locks require local data/state and at most 64 contexts");
+@@ -751,7 +775,8 @@ int run(int argc, char** argv) {
+     if (measured) {
+         const auto plain = cc.rfind("rdma-",0) == 0 ? cc.substr(5) : cc;
+         policy.protocol = plain == "none" ? PolicyProtocol::None : plain == "record-2pl" ? PolicyProtocol::Record : plain == "gap-lock" ? PolicyProtocol::Gap :
+-            plain == "next-key" ? PolicyProtocol::NextKey : plain == "prior-key" ? PolicyProtocol::PriorKey : plain == "predicate" ? PolicyProtocol::Predicate :
++            plain == "next-key" ? PolicyProtocol::NextKey : plain == "prior-key" ? PolicyProtocol::PriorKey : plain == "lomet-krl" ? PolicyProtocol::LometKrl :
++            plain == "graefe-modes" ? PolicyProtocol::GraefeModes : plain == "predicate" ? PolicyProtocol::Predicate :
+             plain == "exact-range" ? PolicyProtocol::ExactRange : plain == "precision-lock" ? PolicyProtocol::Precision :
+             plain == "griffin-pl" ? PolicyProtocol::Griffin : plain == "citron" ? PolicyProtocol::Predicate : PolicyProtocol::Hierarchy;
+         if(compact_record) {
+@@ -764,6 +789,12 @@ int run(int argc, char** argv) {
+             stats=run_compact_precision_workload(*index,trace,policy);
+         } else if(compact_exact) {
+             stats=run_compact_exact_workload(*index,trace,policy);
++        } else if(compact_leaf) {
++            policy.protocol=PolicyProtocol::LeafRange;
++            // Large dense atom array: padding would multiply its footprint.
++            policy.hierarchy_padded=false;
++            policy.measurement_begin=[&]{snapshot_data();};
++            stats=run_compact_leaf_workload(*index,trace,policy);
+         } else if(compact_hierarchy) {
+             stats=run_compact_hierarchy_workload(*index,trace,policy);
+         } else if (cc == "citron" || cc == "rdma-citron") {
+@@ -969,7 +1000,7 @@ int run(int argc, char** argv) {
+         std::cout << ',' << rdma_diag.txn_wait_ns;
+         if (measured) {
+             const auto& m=stats.policy;
+-            std::cout << ",2," << wait_policy_name(policy.wait_policy) << ',' << (compact_precision?"compact-precision-state":compact_exact?"compact-exact-state":compact_hierarchy?"compact-hierarchy-state":compact_key?"compact-key-state":compact_record?"compact-record-state":policy.txn_state_port?"native-rdma-state":policy.coordinator_host.empty()?"native-local-state":"tcp-control+rdma-slots")
++            std::cout << ",2," << wait_policy_name(policy.wait_policy) << ',' << (compact_precision?"compact-precision-state":compact_exact?"compact-exact-state":compact_leaf?"compact-leaf-state":compact_hierarchy?"compact-hierarchy-state":compact_key?"compact-key-state":compact_record?"compact-record-state":policy.txn_state_port?"native-rdma-state":policy.coordinator_host.empty()?"native-local-state":"tcp-control+rdma-slots")
+                 << ',' << m.logical_started << ',' << m.unfinished << ',' << m.logical_failed << ',' << m.retries << ',' << m.max_retries
+                 << ',' << m.wound_aborts << ',' << m.deadline_aborts << ',' << m.retry_exhausted << ',' << m.completed_retries << ',' << m.unfinished_retries;
+             for (const auto* q : {&m.successful_attempt,&m.logical_completion,&m.lock_wait,&m.lock_call,&m.release})
+@@ -1043,31 +1074,31 @@ int run(int argc, char** argv) {
+                   << ',' << (compact_exact?stats.policy.exact_plan_bytes:0)
+                   << ',' << (compact_exact?(policy.exact_latency?1:0):1)
+                   << ',' << (compact_exact?(policy.exact_statistics?1:0):1);
+-        std::cout << ',' << (classic_key?(compact_key?"compact":"generic"):"not-applicable")
++        std::cout << ',' << (key_range_protocol?(compact_key?"compact":"generic"):"not-applicable")
+                   << ',' << (compact_key?stats.policy.record_lock_bytes:0)
+                   << ',' << (compact_key?stats.policy.record_directory_bytes:0)
+                   << ',' << (compact_key?stats.policy.record_state_bytes:0)
+                   << ',' << (compact_key?stats.policy.record_held_bytes:0)
+                   << ',' << (compact_key?(policy.key_latency?1:0):1) << ',' << (compact_key?(policy.key_statistics?1:0):1);
+-        std::cout << ',' << (cc=="hierarchical"?(compact_hierarchy?"compact":"generic"):"not-applicable")
+-                  << ',' << (compact_hierarchy?stats.policy.record_lock_bytes:0)
+-                  << ',' << (compact_hierarchy?stats.policy.record_state_bytes:0)
+-                  << ',' << (compact_hierarchy?stats.policy.record_held_bytes:0)
++        std::cout << ',' << (cc=="hierarchical"?(compact_leaf?"compact-leaf":compact_hierarchy?"compact":"generic"):"not-applicable")
++                  << ',' << ((compact_hierarchy||compact_leaf)?stats.policy.hierarchy_lock_bytes:0)
++                  << ',' << ((compact_hierarchy||compact_leaf)?stats.policy.hierarchy_state_bytes:0)
++                  << ',' << ((compact_hierarchy||compact_leaf)?stats.policy.record_held_bytes:0)
+                   << ',' << stats.policy.hierarchy_lease_bytes << ',' << stats.policy.hierarchy_plan_bytes
+                   << ',' << stats.policy.hierarchy_cas_retries << ',' << (compact_hierarchy && policy.hierarchy_implicit_root?1:0)
+                   << ',' << (compact_hierarchy && policy.hierarchy_padded?1:0)
+-                  << ',' << (compact_hierarchy?(policy.hierarchy_latency?1:0):1)
+-                  << ',' << (compact_hierarchy?(policy.hierarchy_statistics?1:0):1);
+-        std::cout << ',' << ((compact_record || compact_key || compact_exact || compact_precision || compact_hierarchy)?policy.retry_backoff:"not-applicable")
++                  << ',' << ((compact_hierarchy||compact_leaf)?(policy.hierarchy_latency?1:0):1)
++                  << ',' << ((compact_hierarchy||compact_leaf)?(policy.hierarchy_statistics?1:0):1);
++        std::cout << ',' << ((compact_record || compact_key || compact_exact || compact_precision || compact_hierarchy || compact_leaf)?policy.retry_backoff:"not-applicable")
+                   << ',' << stats.policy.retry_backoff_count << ',' << stats.policy.retry_backoff_ns
+                   << ',' << stats.policy.committed_read_only << ',' << stats.policy.committed_with_writes;
+         std::cout << '\n';
+     } else {
+-        if(cc=="hierarchical")std::cout<<"hierarchy_lock_table="<<(compact_hierarchy?"compact":"generic")
+-            <<",hierarchy_lock_bytes="<<(compact_hierarchy?stats.policy.record_lock_bytes:0)
++        if(cc=="hierarchical")std::cout<<"hierarchy_lock_table="<<(compact_leaf?"compact-leaf":compact_hierarchy?"compact":"generic")
++            <<",hierarchy_lock_bytes="<<((compact_hierarchy||compact_leaf)?stats.policy.hierarchy_lock_bytes:0)
+             <<",hierarchy_lease_bytes="<<stats.policy.hierarchy_lease_bytes
+             <<",hierarchy_implicit_root="<<policy.hierarchy_implicit_root<<",hierarchy_padded="<<policy.hierarchy_padded<<"\n";
+-        if(classic_key)std::cout<<"key_lock_table="<<(compact_key?"compact":"generic")
++        if(key_range_protocol)std::cout<<"key_lock_table="<<(compact_key?"compact":"generic")
+             <<",key_lock_bytes="<<(compact_key?stats.policy.record_lock_bytes:0)
+             <<",key_directory_bytes="<<(compact_key?stats.policy.record_directory_bytes:0)
+             <<",key_held_capacity_bytes="<<(compact_key?stats.policy.record_held_bytes:0)
+diff --git a/include/common/range.h b/include/common/range.h
+index 6a35a33..4fd2402 100644
+--- a/include/common/range.h
++++ b/include/common/range.h
+@@ -100,6 +100,10 @@ inline bool valid_precision_request(LockMode mode, LockKind kind, const KeyRange
+     return true;
+ }
+ 
++struct RangeLock;
++inline bool lomet_lock_conflict(const RangeLock& lhs, const RangeLock& rhs);
++inline bool graefe_lock_conflict(const RangeLock& lhs, const RangeLock& rhs);
++
+ struct RangeLock {
+     txnid_t txn_id{0};
+     LockMode mode{LockMode::S};
+@@ -113,6 +117,18 @@ struct RangeLock {
+     // LockKind labels for non-Node locks do not isolate conflict namespaces.
+     bool conflicts(const RangeLock& other) const {
+         if(txn_id==other.txn_id)return false;
++        if(kind==LockKind::LometKeyRange || other.kind==LockKind::LometKeyRange) {
++            if(kind!=other.kind)return true;
++            return lomet_lock_conflict(*this,other);
++        }
++        if(kind==LockKind::GraefeKeyRange || other.kind==LockKind::GraefeKeyRange) {
++            if(kind!=other.kind)return true;
++            return graefe_lock_conflict(*this,other);
++        }
++        // Shared/shared never conflicts in any mode table or lock kind.
++        // This is the dominant pair in scan-heavy workloads; skipping the
++        // interval overlap test here keeps the shard scan cheap.
++        if(mode==LockMode::S && other.mode==LockMode::S)return false;
+         const auto predicate=[](LockKind k) {
+             return k==LockKind::PrecisionPredicate || k==LockKind::GriffinPredicate;
+         };
+@@ -168,4 +184,65 @@ struct RangeLock {
+     }
+ };
+ 
++// Composite key-range lock conflicts. Each lock carries one resource range
++// whose geometry is interpreted by the lock kind:
++//  - Lomet: the range is the KRL (k_{i-1}, k_i]; the key component is k_i.
++//  - Graefe: key-only modes use a point, gap-only modes use the open gap,
++//    full modes use [k, next(k)) with the gap part (k, next(k)).
++inline bool lomet_lock_conflict(const RangeLock& lhs, const RangeLock& rhs) {
++    // Identical self-compatible modes: the scan/shared-intention pairs that
++    // dominate a scan-heavy shard. They need no component or overlap work.
++    if(lhs.mode==rhs.mode) {
++        switch(lhs.mode) {
++        case LockMode::LometIS_S:
++        case LockMode::LometIIn_N:
++        case LockMode::LometID_N:
++        case LockMode::LometS_N:
++        case LockMode::LometSIX_N:
++            return false;
++        default:
++            break;
++        }
++    }
++    const auto a=lomet_mode_parts(lhs.mode), b=lomet_mode_parts(rhs.mode);
++    if(!lomet_range_compatible(a.range,b.range) && lhs.range.overlaps(rhs.range))
++        return true;
++    const auto key_a=lomet_effective_key(a), key_b=lomet_effective_key(b);
++    if((key_a==LockComponent::Exclusive || key_b==LockComponent::Exclusive) &&
++       lhs.range.has_end && rhs.range.has_end &&
++       lhs.range.EndKey==rhs.range.EndKey &&
++       lock_component_conflicts(key_a,key_b))
++        return true;
++    return false;
++}
++inline KeyRangeEnt graefe_gap_range(const RangeLock& lock) {
++    KeyRangeEnt gap=lock.range;
++    // Full modes cover the key plus the following gap; exclude the key so a
++    // gap lock and a key lock are independent, as in Figure 8.
++    if(graefe_key_component(lock.mode)!=LockComponent::None && gap.has_start)
++        gap.start_bound=Bound::Open;
++    return gap;
++}
++inline bool graefe_lock_conflict(const RangeLock& lhs, const RangeLock& rhs) {
++    // N, SS, NS and SN contain no exclusive component, so every pair among
++    // them is compatible. Scan-heavy workloads hit this path on every pair.
++    const auto shared_only=[](LockMode mode) {
++        return mode==LockMode::GraefeN || mode==LockMode::GraefeS ||
++               mode==LockMode::GraefeNS || mode==LockMode::GraefeSN;
++    };
++    if(shared_only(lhs.mode) && shared_only(rhs.mode))return false;
++    const auto key_a=graefe_key_component(lhs.mode), key_b=graefe_key_component(rhs.mode);
++    if((key_a==LockComponent::Exclusive || key_b==LockComponent::Exclusive) &&
++       lhs.range.has_start && rhs.range.has_start &&
++       lhs.range.StartKey==rhs.range.StartKey &&
++       lock_component_conflicts(key_a,key_b))
++        return true;
++    const auto gap_a=graefe_gap_component(lhs.mode), gap_b=graefe_gap_component(rhs.mode);
++    if((gap_a==LockComponent::Exclusive || gap_b==LockComponent::Exclusive) &&
++       graefe_gap_range(lhs).overlaps(graefe_gap_range(rhs)) &&
++       lock_component_conflicts(gap_a,gap_b))
++        return true;
++    return false;
++}
++
+ }  // namespace rrl
+diff --git a/include/common/types.h b/include/common/types.h
+index f27ed19..e45d26e 100644
+--- a/include/common/types.h
++++ b/include/common/types.h
+@@ -29,7 +29,31 @@ enum RC {
+ enum access_t { RD, WR, XP, SCAN };
+ enum lock_t { DLOCK_EX = 0, DLOCK_SH, LOCK_NONE };
+ 
+-enum class LockMode : std::uint8_t { IS, IX, S, X, SIX, U, IU, SIU, UIX };
++enum class LockMode : std::uint8_t {
++    IS, IX, S, X, SIX, U, IU, SIU, UIX,
++    // Lomet VLDB 1993 Table 8 (RangeMode, KeyMode) combinations.
++    // The range is the next-key KRL (k_{i-1}, k_i]; the key mode locks k_i.
++    LometIS_S,
++    LometIIn_N,
++    LometID_N,
++    LometIU_X,
++    LometIIn_X,
++    LometS_N,     // covering range S (renamed S- in Table 9)
++    LometSIX_N,
++    LometX_X,     // Table 9 X = (ID-X, SIX-X)
++    LometS_X,     // range S plus key X (update/insert inside a scanned KRL)
++    // Graefe TODS 2010 Figure 8: (KeyMode, GapMode) on the prior key and
++    // the open gap (k, next(k)). N never conflicts.
++    GraefeN,
++    GraefeS,
++    GraefeX,
++    GraefeNS,
++    GraefeNX,
++    GraefeSN,
++    GraefeSX,
++    GraefeXN,
++    GraefeXS,
++};
+ 
+ enum class LockKind : std::uint8_t {
+     Record,
+@@ -49,6 +73,8 @@ enum class LockKind : std::uint8_t {
+     PrecisionUpdate,    // Jordan1981 Lu: actual tuple key, mode X
+     GriffinPredicate,   // Griffin Lp: membership-only scan guard
+     GriffinUpdate,      // Griffin Lu: insert/delete membership key
++    LometKeyRange,      // (RangeMode, KeyMode) on the next-key KRL
++    GraefeKeyRange,     // (KeyMode, GapMode) on the prior key/gap unit
+ };
+ 
+ // Gray1976 Table 1: IS/IX/S/SIX/X. Microsoft SQL Server locking guide,
+@@ -90,4 +116,144 @@ inline LockMode lock_mode_record_cover(LockMode mode) {
+     return mode;
+ }
+ 
++// A single component of a composite key/gap lock. None never conflicts.
++enum class LockComponent : std::uint8_t { None, Shared, Exclusive };
++
++inline bool valid_lomet_mode(LockMode mode) {
++    return mode>=LockMode::LometIS_S && mode<=LockMode::LometS_X;
++}
++inline bool valid_graefe_mode(LockMode mode) {
++    return mode>=LockMode::GraefeN && mode<=LockMode::GraefeXS;
++}
++inline bool valid_lock_mode_for_kind(LockMode mode, LockKind kind) {
++    if(kind==LockKind::LometKeyRange)return valid_lomet_mode(mode);
++    if(kind==LockKind::GraefeKeyRange)return valid_graefe_mode(mode);
++    return valid_lock_mode(mode);
++}
++inline bool lock_component_conflicts(LockComponent lhs, LockComponent rhs) {
++    if(lhs==LockComponent::None || rhs==LockComponent::None)return false;
++    return lhs==LockComponent::Exclusive || rhs==LockComponent::Exclusive;
++}
++inline LockComponent lock_component_join(LockComponent lhs, LockComponent rhs) {
++    if(lhs==LockComponent::Exclusive || rhs==LockComponent::Exclusive)
++        return LockComponent::Exclusive;
++    if(lhs==LockComponent::Shared || rhs==LockComponent::Shared)
++        return LockComponent::Shared;
++    return LockComponent::None;
++}
++
++// Lomet VLDB 1993 Table 8: (range mode, key mode). IIn and ID exist only as
++// range components; they are not general LockMode values.
++enum class LometRangeMode : std::uint8_t { IS, IU, IIn, ID, S, SIX, X };
++struct LometModeParts {
++    LometRangeMode range{LometRangeMode::IS};
++    LockComponent key{LockComponent::None};
++};
++inline LometModeParts lomet_mode_parts(LockMode mode) {
++    switch(mode) {
++    case LockMode::LometIS_S: return {LometRangeMode::IS, LockComponent::Shared};
++    case LockMode::LometIIn_N: return {LometRangeMode::IIn, LockComponent::None};
++    case LockMode::LometID_N: return {LometRangeMode::ID, LockComponent::None};
++    case LockMode::LometIU_X: return {LometRangeMode::IU, LockComponent::Exclusive};
++    case LockMode::LometIIn_X: return {LometRangeMode::IIn, LockComponent::Exclusive};
++    case LockMode::LometS_N: return {LometRangeMode::S, LockComponent::None};
++    case LockMode::LometSIX_N: return {LometRangeMode::SIX, LockComponent::None};
++    case LockMode::LometX_X: return {LometRangeMode::X, LockComponent::Exclusive};
++    case LockMode::LometS_X: return {LometRangeMode::S, LockComponent::Exclusive};
++    default: return {LometRangeMode::X, LockComponent::Exclusive};
++    }
++}
++// Lomet Table 6 (range modes). x marks compatible pairs; same-mode
++// intention/covering locks coexist, X excludes itself.
++inline bool lomet_range_compatible(LometRangeMode lhs, LometRangeMode rhs) {
++    if(lhs==rhs)return lhs!=LometRangeMode::X;
++    const auto pair=[](LometRangeMode a, LometRangeMode b, LometRangeMode x, LometRangeMode y) {
++        return (a==x && b==y) || (a==y && b==x);
++    };
++    return pair(lhs,rhs,LometRangeMode::IS,LometRangeMode::IU) ||
++           pair(lhs,rhs,LometRangeMode::IS,LometRangeMode::IIn) ||
++           pair(lhs,rhs,LometRangeMode::IS,LometRangeMode::ID) ||
++           pair(lhs,rhs,LometRangeMode::IS,LometRangeMode::S) ||
++           pair(lhs,rhs,LometRangeMode::IS,LometRangeMode::SIX) ||
++           pair(lhs,rhs,LometRangeMode::IU,LometRangeMode::IIn) ||
++           pair(lhs,rhs,LometRangeMode::IU,LometRangeMode::ID) ||
++           pair(lhs,rhs,LometRangeMode::S,LometRangeMode::SIX);
++}
++inline LometRangeMode lomet_range_join(LometRangeMode lhs, LometRangeMode rhs) {
++    if(lhs==rhs)return lhs;
++    if(lhs==LometRangeMode::X || rhs==LometRangeMode::X)return LometRangeMode::X;
++    if(lhs==LometRangeMode::SIX || rhs==LometRangeMode::SIX)return LometRangeMode::SIX;
++    if(lhs==LometRangeMode::S || rhs==LometRangeMode::S)return LometRangeMode::S;
++    if(lhs==LometRangeMode::ID || rhs==LometRangeMode::ID)return LometRangeMode::ID;
++    if(lhs==LometRangeMode::IIn || rhs==LometRangeMode::IIn)return LometRangeMode::IIn;
++    if(lhs==LometRangeMode::IU || rhs==LometRangeMode::IU)return LometRangeMode::IU;
++    return LometRangeMode::IS;
++}
++inline LockMode lomet_compose(LometRangeMode range, LockComponent key) {
++    if(range==LometRangeMode::IS && key==LockComponent::Shared)return LockMode::LometIS_S;
++    if(range==LometRangeMode::IIn && key==LockComponent::None)return LockMode::LometIIn_N;
++    if(range==LometRangeMode::ID && key==LockComponent::None)return LockMode::LometID_N;
++    if(range==LometRangeMode::IU && key==LockComponent::Exclusive)return LockMode::LometIU_X;
++    if(range==LometRangeMode::IIn && key==LockComponent::Exclusive)return LockMode::LometIIn_X;
++    if(range==LometRangeMode::S && key==LockComponent::None)return LockMode::LometS_N;
++    if(range==LometRangeMode::SIX && key==LockComponent::None)return LockMode::LometSIX_N;
++    if(range==LometRangeMode::S && key==LockComponent::Exclusive)return LockMode::LometS_X;
++    // Unknown component combinations have no distinct Table 8 name; X is
++    // the conservative same-transaction join.
++    return LockMode::LometX_X;
++}
++inline LockMode lomet_mode_join(LockMode held, LockMode requested) {
++    const auto lhs=lomet_mode_parts(held), rhs=lomet_mode_parts(requested);
++    return lomet_compose(lomet_range_join(lhs.range,rhs.range),
++                         lock_component_join(lhs.key,rhs.key));
++}
++// A covering range mode also locks the upper key: range S/SIX cover it in S,
++// range X covers it in X. Intention range modes do not cover the key.
++inline LockComponent lomet_effective_key(const LometModeParts& parts) {
++    if(parts.range==LometRangeMode::X)return LockComponent::Exclusive;
++    if(parts.range==LometRangeMode::S || parts.range==LometRangeMode::SIX)
++        return parts.key==LockComponent::Exclusive?LockComponent::Exclusive:LockComponent::Shared;
++    return parts.key;
++}
++
++// Graefe TODS 2010 Figure 8: (key mode, gap mode).
++inline LockComponent graefe_key_component(LockMode mode) {
++    switch(mode) {
++    case LockMode::GraefeS: case LockMode::GraefeSN: case LockMode::GraefeSX:
++        return LockComponent::Shared;
++    case LockMode::GraefeX: case LockMode::GraefeXN: case LockMode::GraefeXS:
++        return LockComponent::Exclusive;
++    default: return LockComponent::None;
++    }
++}
++inline LockComponent graefe_gap_component(LockMode mode) {
++    switch(mode) {
++    case LockMode::GraefeS: case LockMode::GraefeNS: case LockMode::GraefeXS:
++        return LockComponent::Shared;
++    case LockMode::GraefeX: case LockMode::GraefeNX: case LockMode::GraefeSX:
++        return LockComponent::Exclusive;
++    default: return LockComponent::None;
++    }
++}
++inline LockMode graefe_compose(LockComponent key, LockComponent gap) {
++    if(key==LockComponent::None && gap==LockComponent::None)return LockMode::GraefeN;
++    if(key==LockComponent::Shared && gap==LockComponent::None)return LockMode::GraefeSN;
++    if(key==LockComponent::Exclusive && gap==LockComponent::None)return LockMode::GraefeXN;
++    if(key==LockComponent::None && gap==LockComponent::Shared)return LockMode::GraefeNS;
++    if(key==LockComponent::None && gap==LockComponent::Exclusive)return LockMode::GraefeNX;
++    if(key==LockComponent::Shared && gap==LockComponent::Shared)return LockMode::GraefeS;
++    if(key==LockComponent::Exclusive && gap==LockComponent::Shared)return LockMode::GraefeXS;
++    if(key==LockComponent::Shared && gap==LockComponent::Exclusive)return LockMode::GraefeSX;
++    return LockMode::GraefeX;
++}
++inline LockMode graefe_mode_join(LockMode held, LockMode requested) {
++    return graefe_compose(lock_component_join(graefe_key_component(held),graefe_key_component(requested)),
++                          lock_component_join(graefe_gap_component(held),graefe_gap_component(requested)));
++}
++inline LockMode lock_mode_join_for_kind(LockMode held, LockMode requested, LockKind kind) {
++    if(kind==LockKind::LometKeyRange)return lomet_mode_join(held,requested);
++    if(kind==LockKind::GraefeKeyRange)return graefe_mode_join(held,requested);
++    return lock_mode_join(held,requested);
++}
++
+ }  // namespace rrl
+diff --git a/include/lock/classic_lock_table.h b/include/lock/classic_lock_table.h
+index 6cbf0c7..48746d9 100644
+--- a/include/lock/classic_lock_table.h
++++ b/include/lock/classic_lock_table.h
+@@ -12,7 +12,8 @@ public:
+     ClassicLockTable(std::vector<idx_key_t> keys,std::size_t contexts,PolicyProtocol protocol)
+         : keys_(normalize(std::move(keys))), protocol_(protocol),
+           authority_(resource_count(keys_.size(),protocol),{},contexts) {
+-        if(protocol!=PolicyProtocol::NextKey && protocol!=PolicyProtocol::PriorKey && protocol!=PolicyProtocol::Gap)
++        if(protocol!=PolicyProtocol::NextKey && protocol!=PolicyProtocol::PriorKey &&
++           protocol!=PolicyProtocol::Gap && protocol!=PolicyProtocol::GraefeModes)
+             throw std::invalid_argument("invalid classic lock protocol");
+         while(dense_<keys_.size() && keys_[dense_]==dense_)++dense_;
+         // Dense coordinates are implicit. Retain only the sparse suffix,
+@@ -26,12 +27,48 @@ public:
+     template<WaitPolicy Policy>
+     PolicyReply acquire(Client& client,LockMode mode,const KeyRangeEnt& range,LockKind kind) {
+         PolicyReply reply{TxnResult::Ok,client.id(),0};
+-        if(!range.valid() || (mode!=LockMode::S && mode!=LockMode::X))return {};
++        if(!range.valid())return {};
++        if(protocol_!=PolicyProtocol::GraefeModes && mode!=LockMode::S && mode!=LockMode::X)return {};
+         auto take=[&](std::size_t resource) {
+             const auto r=client.acquire<Policy>(*authority_.locate(resource),mode);
+             reply.result=r.result;reply.wait_ns+=r.wait_ns;
+             return r.result==TxnResult::Ok;
+         };
++        if(protocol_==PolicyProtocol::GraefeModes) {
++            // Graefe TODS 2010 §5.1: the key and gap components are independent
++            // resources named by the fixed coordinate directory. A point atom
++            // carries the key component; the gap after a coordinate carries the
++            // gap component. Future inserts split neither name.
++            if(kind!=LockKind::GraefeKeyRange || !valid_graefe_mode(mode))return {};
++            const auto key_part=graefe_key_component(mode),gap_part=graefe_gap_component(mode);
++            if(range.has_start && !registered(range.StartKey,lower(range.StartKey)))return {};
++            if(range.has_end && !registered(range.EndKey,lower(range.EndKey)))return {};
++            if(key_part!=LockComponent::None) {
++                const auto atom_mode=key_part==LockComponent::Shared?LockMode::S:LockMode::X;
++                auto first=range.has_start ? (range.start_bound==Bound::Closed ?
++                    lower(range.StartKey):lower(range.StartKey)+1) : 0;
++                auto last=range.has_end ? (range.end_bound==Bound::Open ?
++                    lower(range.EndKey):lower(range.EndKey)+1) : key_count();
++                if(first>last)return {};
++                for(auto rank=first;rank<last;++rank) {
++                    const auto r=client.acquire<Policy>(*authority_.locate(2*rank+1),atom_mode);
++                    reply.result=r.result;reply.wait_ns+=r.wait_ns;
++                    if(r.result!=TxnResult::Ok)return reply;
++                }
++            }
++            if(gap_part!=LockComponent::None) {
++                const auto atom_mode=gap_part==LockComponent::Shared?LockMode::S:LockMode::X;
++                const auto first=range.has_start?lower(range.StartKey):0;
++                const auto last=range.has_end?lower(range.EndKey):key_count();
++                if(first>last)return {};
++                for(auto rank=first;rank<last;++rank) {
++                    const auto r=client.acquire<Policy>(*authority_.locate(2*rank+2),atom_mode);
++                    reply.result=r.result;reply.wait_ns+=r.wait_ns;
++                    if(r.result!=TxnResult::Ok)return reply;
++                }
++            }
++            return reply;
++        }
+         if(protocol_==PolicyProtocol::Gap) {
+             // Record and insert-intent conflict on actual key ownership.
+             // Gap guards only conflict with insert-intent, never with records.
+diff --git a/include/txn/policy_workload.h b/include/txn/policy_workload.h
+index cf2b727..ea7a87e 100644
+--- a/include/txn/policy_workload.h
++++ b/include/txn/policy_workload.h
+@@ -4,7 +4,7 @@
+ #include <functional>
+ namespace rrl {
+ class LocalNativePolicyState;
+-enum class PolicyProtocol { Record, Gap, NextKey, Hierarchy, Predicate, None, ExactRange, PriorKey, Precision, Griffin };
++enum class PolicyProtocol { Record, Gap, NextKey, Hierarchy, Predicate, None, ExactRange, PriorKey, Precision, Griffin, LometKrl, GraefeModes, LeafRange };
+ struct PolicyRunConfig {
+     // Local record-only backend; auto keeps generic for unsupported geometry.
+     std::string retry_backoff{"adaptive"};
+@@ -51,6 +51,7 @@ struct PolicyRunConfig {
+ };
+ struct PolicyStats {
+     std::uint64_t hierarchy_lease_bytes{0},hierarchy_plan_bytes{0},hierarchy_cas_retries{0};
++    std::uint64_t hierarchy_lock_bytes{0},hierarchy_state_bytes{0};
+     std::uint64_t precision_lock_bytes{0},precision_plan_bytes{0},precision_state_bytes{0},precision_held_bytes{0};
+     std::uint64_t retry_backoff_count{0},retry_backoff_ns{0};
+     std::uint64_t committed_read_only{0},committed_with_writes{0};
+diff --git a/include/txn/record_workload.h b/include/txn/record_workload.h
+index 223ca82..b81f94d 100644
+--- a/include/txn/record_workload.h
++++ b/include/txn/record_workload.h
+@@ -7,4 +7,7 @@ RunStats run_compact_precision_workload(BTreeIndex&, const WorkloadTrace&, const
+ RunStats run_compact_exact_workload(BTreeIndex&, const WorkloadTrace&, const PolicyRunConfig&);
+ RunStats run_compact_key_workload(BTreeIndex&, const WorkloadTrace&, const PolicyRunConfig&);
+ RunStats run_compact_hierarchy_workload(BTreeIndex&, const WorkloadTrace&, const PolicyRunConfig&);
++// Strict leaf 2PL: scans hold real leaf S to commit; point writes hold leaf
++// IX/X plus per-key atom X. Leaf identities are hashed into a fixed table.
++RunStats run_compact_leaf_workload(BTreeIndex&, const WorkloadTrace&, const PolicyRunConfig&);
+ }
+diff --git a/scripts/run_local_matrix.py b/scripts/run_local_matrix.py
+index 363d206..79bb2ec 100644
+--- a/scripts/run_local_matrix.py
++++ b/scripts/run_local_matrix.py
+@@ -20,6 +20,8 @@ LOCAL_PROTOCOLS = (
+     "gap-lock",
+     "next-key",
+     "prior-key",
++    "lomet-krl",
++    "graefe-modes",
+     "hierarchical",
+     "exact-range",
+ )
+@@ -149,14 +151,16 @@ def main() -> int:
+     parser.add_argument("--default-bucket", type=int, default=defaults["default_bucket"])
+     parser.add_argument("--request-distribution", choices=("auto", "uniform", "zipfian", "hotspot"), default=defaults["request_distribution"])
+     parser.add_argument("--ycsb-unique-keys", type=int, choices=(0, 1), default=defaults["ycsb_unique_keys"])
++    parser.add_argument("--key-lock-table", choices=("auto", "generic", "compact"), default="auto",
++                        help="physical key-range lock table; generic keeps next-key/Lomet/Graefe comparable")
+     parser.add_argument("--dry-run", action="store_true", help="print case count and commands without starting the runner")
+     parser.add_argument("--resume", type=Path, default=None,
+                         help="resume an existing CSV; every recorded matrix_case is skipped")
+     parser.add_argument("--stop-on-error", action="store_true",
+                         help="stop at the first failed case instead of recording it and continuing")
+     args = parser.parse_args()
+-    if args.threads != 32:
+-        raise SystemExit("this matrix is fixed to 32 OS threads")
++    if args.threads < 1:
++        raise SystemExit("threads must be positive")
+     if args.duration < 10 or args.warmup < 0:
+         raise SystemExit("duration must be >=10 seconds and warmup nonnegative")
+     if any(value < 1 for value in (*args.ranges, *args.buckets, args.default_bucket)):
+@@ -176,7 +180,7 @@ def main() -> int:
+         output = args.output or root / "experiments" / "results" / f"local-ycsb-{stamp}.csv"
+         log_dir = args.log_dir or root / "experiments" / "logs" / f"local-ycsb-{stamp}"
+     plan = list(cases(args))
+-    print(f"cases={len(plan)} threads=32 execution_mode=threads coroutines=1")
++    print(f"cases={len(plan)} threads={args.threads} execution_mode=threads coroutines=1")
+     print(f"zipf_values={args.zipf_values} hotspot_data={args.hotspot_data_fractions} hotspot_ops={args.hotspot_opn_fractions}")
+     if args.dry_run:
+         return 0
+@@ -200,6 +204,7 @@ def main() -> int:
+         "workloads": args.workloads,
+         "protocols": args.protocols,
+         "wait_policies": args.wait_policies,
++        "key_lock_table": args.key_lock_table,
+         "ranges": args.ranges,
+         "buckets": args.buckets,
+         "request_distribution": args.request_distribution,
+@@ -236,7 +241,7 @@ def main() -> int:
+             str(binary), "--index", "v2", "--cc", case["cc"], "--workload", case["workload"],
+             "--keys", str(args.keys), "--txns", str(args.txns), "--ops", str(args.ops),
+             "--ycsb-unique-keys", str(args.ycsb_unique_keys), "--range", str(case["range"]),
+-            "--threads", "32", "--seed", str(args.seed), "--zipf", str(case["zipf"]),
++            "--threads", str(args.threads), "--seed", str(args.seed), "--zipf", str(case["zipf"]),
+             "--request-distribution", args.request_distribution,
+             "--hotspot-data-fraction", str(case["hotspot_data_fraction"]),
+             "--hotspot-opn-fraction", str(case["hotspot_opn_fraction"]),
+@@ -247,6 +252,8 @@ def main() -> int:
+         if case["cc"] != "none":
+             command += ["--wait-policy", case["wait_policy"], "--max-attempts", str(args.max_attempts),
+                         "--wait-timeout-ms", str(args.wait_timeout_ms), "--lock-budget", str(args.lock_budget)]
++        if case["cc"] in ("next-key", "gap-lock", "prior-key", "lomet-krl", "graefe-modes"):
++            command += ["--key-lock-table", args.key_lock_table]
+         label = f"{number:04d}-{case['workload']}-{case['cc']}-{case['profile']}-b{case['bucket']}-{case['wait_policy']}"
+         try:
+             completed = subprocess.run(command, cwd=root, text=True, capture_output=True, check=True)
+diff --git a/scripts/run_shared_matrices.py b/scripts/run_shared_matrices.py
+index 25079f7..3102312 100644
+--- a/scripts/run_shared_matrices.py
++++ b/scripts/run_shared_matrices.py
+@@ -419,7 +419,7 @@ def main():
+         raise SystemExit("zipf must be finite and nonnegative")
+     if any(w in ("ycsb-e","ycsb-e-skew") for w in config["workloads"]) and any(type(n) is not int or n<1 for n in config["ranges"]):
+         raise SystemExit("YCSB-E scan widths must be positive integers")
+-    if set(config["local_ccs"]) - {"none", "record-2pl", "gap-lock", "next-key", "prior-key", "hierarchical", "predicate", "exact-range", "precision-lock", "griffin-pl", "citron"}: raise SystemExit("invalid local protocols")
++    if set(config["local_ccs"]) - {"none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "precision-lock", "griffin-pl", "citron"}: raise SystemExit("invalid local protocols")
+     if args.mode in ("local","both") and not config["local_ccs"]:raise SystemExit("empty local protocols")
+     if args.mode in ("cross-host","both") and not config["rdma_ccs"]:raise SystemExit("empty RDMA protocols")
+     if set(config["rdma_ccs"]) - {"rdma-record-2pl", "rdma-gap-lock", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-precision-lock", "rdma-griffin-pl"}: raise SystemExit("invalid RDMA protocols")
+@@ -548,6 +548,34 @@ def main():
+                     execution_stack_bytes=config["coroutine_stack_bytes"], ycsb_unique_keys=config["ycsb_unique_keys"],
+                     campaign_config_sha256=config_fingerprint(config),
+                     run=run+1, seed=cfg["seed"], range=length, bucket=bucket, zipf=config["zipf"], **row)
++    def unfinished_row(mode, point, exc):
++        """Placeholder for a protocol that cannot run at this geometry.
++
++        The case is still recorded so the matrix stays rectangular and the
++        missing point is visible instead of silently absent.
++        """
++        workload,length,cc,bucket,threads,run,policy = point
++        return dict(source_commit=commit, result_kind=kind,
++                    transport="rdma-cross-host-shared" if mode=="cross-host" else "local-no-rdma",
++                    workload=workload, index="rdma" if mode=="cross-host" else "v2",
++                    cc=cc, range=length, bucket=bucket, threads=threads,
++                    run=run+1, seed=config["seeds"][run], zipf=config["zipf"],
++                    wait_policy=policy, progress_status="unfinished",
++                    failure_reason=(type(exc).__name__+": "+str(exc)).replace("\n"," ")[:400])
++    def run_case(mode, point, label, duration=None):
++        try:
++            return execute(mode, point, label, duration), None
++        except (KeyboardInterrupt, SystemExit):
++            raise
++        except BaseException as exc:
++            row = unfinished_row(mode, point, exc)
++            state.setdefault("unfinished_cases", []).append(
++                dict(cc=point[2], zipf=config["zipf"], threads=point[4],
++                     range=point[1], bucket=point[3], policy=point[6],
++                     reason=row["failure_reason"]))
++            state["unfinished_count"] = len(state["unfinished_cases"])
++            print("unfinished " + point[2] + " zipf=" + str(config["zipf"]) + ": " + row["failure_reason"][:160], flush=True)
++            return row, exc
+     try:
+         if not args.smoke:
+             publish("correctness")
+@@ -581,7 +609,7 @@ def main():
+                         preflight.append((scan_workload,max(config["ranges"]),cc,bucket,max(config["threads"]),run,policy))
+             state["preflight_expected"]=len(preflight)
+             for i,point in enumerate(preflight):
+-                row=execute("cross-host",point,"preflight-"+str(i),duration=args.validation_seconds if args.smoke else 10)
++                row,exc=run_case("cross-host",point,"preflight-"+str(i),duration=args.validation_seconds if args.smoke else 10)
+                 state.setdefault("preflight_rows",[]).append(row)
+                 state["preflight_completed"] += 1;publish("capacity-preflight")
+         if args.preflight_only:
+@@ -620,7 +648,7 @@ def main():
+                     state["local_completed" if mode=="local" else "cross_host_completed"] += 1
+                     publish(mode);continue
+                 state["current_case"]=dict(mode=mode,index=index,point=point);publish(mode)
+-                rows.append(execute(mode,point,label))
++                rows.append(run_case(mode,point,label)[0])
+                 if rows[-1]["progress_status"]=="no-commits":state["no_progress_cases"]+=1
+                 write_matrix_rows(rows,outpath,logs/"matrix.tmp")
+                 state["local_completed" if mode=="local" else "cross_host_completed"] += 1
+diff --git a/src/lock/lock_manager.cpp b/src/lock/lock_manager.cpp
+index 0dc00c0..6e09df1 100644
+--- a/src/lock/lock_manager.cpp
++++ b/src/lock/lock_manager.cpp
+@@ -98,7 +98,8 @@ bool is_point_range(const KeyRangeEnt& range) {
+ 
+ RC LockManager::lock(txnid_t txn_id, LockMode mode, const KeyRangeEnt& range,
+                      LockKind kind, std::vector<txnid_t>* conflicts) {
+-    if (!txn_id || !valid_lock_mode(mode) || kind>LockKind::GriffinUpdate || range.empty() || !range.valid() || !valid_precision_request(mode,kind,range)) return ERROR;
++    if (!txn_id || !valid_lock_mode_for_kind(mode,kind) || kind>LockKind::GraefeKeyRange ||
++        range.empty() || !range.valid() || !valid_precision_request(mode,kind,range)) return ERROR;
+     if (conflicts) conflicts->clear();
+     const auto ids = shard_ids(range, kind, mode);
+     std::vector<std::unique_lock<std::mutex>> guards;
+@@ -110,7 +111,7 @@ RC LockManager::lock(txnid_t txn_id, LockMode mode, const KeyRangeEnt& range,
+         const auto& shard = shards_[id];
+         auto combine = [&](const RangeLock& held) {
+             if (held.txn_id == txn_id && held.kind == kind && same_range(held.range, range))
+-                request.mode = lock_mode_join(request.mode, held.mode);
++                request.mode = lock_mode_join_for_kind(request.mode, held.mode, kind);
+         };
+         if (is_point_range(range)) {
+             const auto it = shard.point_locks.find(range.StartKey);
+@@ -150,14 +151,14 @@ RC LockManager::lock(txnid_t txn_id, LockMode mode, const KeyRangeEnt& range,
+             auto it = std::find_if(table.begin(), table.end(), [&](const RangeLock& held) {
+                 return held.txn_id == txn_id && held.kind == kind && same_range(held.range, range);
+             });
+-            if (it != table.end()) it->mode = lock_mode_join(it->mode, mode);
++            if (it != table.end()) it->mode = lock_mode_join_for_kind(it->mode, mode, kind);
+             else table.push_back(request);
+         } else {
+             auto& table = shard.range_locks;
+             auto it = std::find_if(table.begin(), table.end(), [&](const RangeLock& held) {
+                 return held.txn_id == txn_id && held.kind == kind && same_range(held.range, range);
+             });
+-            if (it != table.end()) it->mode = lock_mode_join(it->mode, mode);
++            if (it != table.end()) it->mode = lock_mode_join_for_kind(it->mode, mode, kind);
+             else table.push_back(request);
+         }
+     }
+diff --git a/src/lock/native_policy.cpp b/src/lock/native_policy.cpp
+index 5b3a42b..e73c845 100644
+--- a/src/lock/native_policy.cpp
++++ b/src/lock/native_policy.cpp
+@@ -225,7 +225,7 @@ PolicyReply NativePolicyClient::acquire_batch(txnid_t id, LockMode mode,
+                                                    LockKind kind) {
+     auto& p=*impl_;p.lock_result=RCOK;const auto start=Clock::now();bool waited=false;
+     auto reply=[&](TxnResult result){return PolicyReply{result,id,waited?nanos(Clock::now()-start):0};};
+-    if (ranges.empty() || !valid_lock_mode(mode)) return reply(TxnResult::Error);
++    if (ranges.empty() || !valid_lock_mode_for_kind(mode,kind)) return reply(TxnResult::Error);
+     for (const auto& range : ranges) if (range.empty() || !range.valid()) return reply(TxnResult::Error);
+     for (;;) {
+         const auto status=p.status(id);if(status!=TxnResult::Ok)return reply(status);
+@@ -433,7 +433,7 @@ PolicyReply LocalNativePolicyClient::acquire_batch(txnid_t id, LockMode mode,
+                                                         LockKind kind) {
+     auto& p=*impl_;const auto start=Clock::now();bool waited=false;
+     auto reply=[&](TxnResult result){return PolicyReply{result,id,waited?nanos(Clock::now()-start):0};};
+-    if (ranges.empty() || !valid_lock_mode(mode)) return reply(TxnResult::Error);
++    if (ranges.empty() || !valid_lock_mode_for_kind(mode,kind)) return reply(TxnResult::Error);
+     for (const auto& range : ranges) if (range.empty() || !range.valid()) return reply(TxnResult::Error);
+     for (;;) {
+         const auto status=p.status(id);if(status!=TxnResult::Ok)return reply(status);
+diff --git a/src/lock/wait_policy.cpp b/src/lock/wait_policy.cpp
+index 0516f68..def3f1a 100644
+--- a/src/lock/wait_policy.cpp
++++ b/src/lock/wait_policy.cpp
+@@ -74,7 +74,8 @@ PolicyReply TransactionCoordinator::begin(std::uint64_t session, WaitPolicy poli
+ }
+ PolicyReply TransactionCoordinator::acquire(std::uint64_t session, txnid_t id, LockMode mode,
+                                            const KeyRangeEnt& range, LockKind kind) {
+-    if (!range.valid() || range.empty() || !valid_lock_mode(mode) || kind > LockKind::GriffinUpdate || !valid_precision_request(mode,kind,range)) return {};
++    if (!range.valid() || range.empty() || !valid_lock_mode_for_kind(mode,kind) ||
++        kind > LockKind::GraefeKeyRange || !valid_precision_request(mode,kind,range)) return {};
+     std::unique_lock<std::mutex> guard(impl_->mutex);
+     auto* txn = impl_->owned(session,id);
+     const auto initial = impl_->status(txn);
+@@ -87,7 +88,7 @@ PolicyReply TransactionCoordinator::acquire(std::uint64_t session, txnid_t id, L
+             r.has_start==range.has_start && r.has_end==range.has_end &&
+             r.start_bound==range.start_bound && r.end_bound==range.end_bound;
+     };
+-    for (const auto& a:txn->locks) if (same(a)) request.mode=lock_mode_join(request.mode,a.mode);
++    for (const auto& a:txn->locks) if (same(a)) request.mode=lock_mode_join_for_kind(request.mode,a.mode,kind);
+     const auto start=Clock::now();
+     bool waited=false;
+     for (;;) {
+diff --git a/src/txn/key_range_plan.h b/src/txn/key_range_plan.h
+index 3281cc5..67cacaa 100644
+--- a/src/txn/key_range_plan.h
++++ b/src/txn/key_range_plan.h
+@@ -5,7 +5,7 @@ namespace rrl::detail {
+ // Graefe2010 section 5.1: neighboring physical keys define next/prior units.
+ // Stable numeric predicates retain their original coverage through SMOs;
+ // no successor-key lock-name migration can silently shrink a held lock.
+-struct KeyRequest {LockMode mode;KeyRangeEnt range;LockKind kind;};
++struct KeyRequest {LockMode mode;KeyRangeEnt range;LockKind kind;bool instant{false};};
+ struct KeyObservation {
+     IndexKeyNeighbors lower,upper;
+     std::vector<idx_key_t> keys;
+@@ -46,14 +46,39 @@ inline bool observe_keys(BTreeIndex& tree,const Operation& op,KeyObservation& ou
+     if(last_inside && out.keys.back()!=out.upper.predecessor)return false;
+     return true;
+ }
++inline KeyRangeEnt explicit_range(bool has_start,idx_key_t start,Bound lb,
++                                  bool has_end,idx_key_t end,Bound rb) {
++    KeyRangeEnt range;range.has_start=has_start;range.StartKey=start;range.start_bound=lb;
++    range.has_end=has_end;range.EndKey=end;range.end_bound=rb;return range;
++}
++// Lomet VLDB 1993: the KRL (k_{i-1}, k_i] is named by its upper key.
++inline KeyRangeEnt lomet_krl(bool has_predecessor,idx_key_t predecessor,idx_key_t upper) {
++    return explicit_range(has_predecessor,predecessor,Bound::Open,true,upper,Bound::Closed);
++}
++inline KeyRangeEnt lomet_tail(bool has_predecessor,idx_key_t predecessor) {
++    return explicit_range(has_predecessor,predecessor,Bound::Open,false,0,Bound::Open);
++}
++// Graefe TODS 2010: the locked unit is the prior key k, the open gap
++// (k, next(k)), or both.
++inline KeyRangeEnt graefe_gap(bool has_predecessor,idx_key_t predecessor,
++                              bool has_successor,idx_key_t successor) {
++    if(has_predecessor && has_successor)return KeyRangeEnt::open(predecessor,successor);
++    if(!has_predecessor && has_successor)return KeyRangeEnt::to_right(successor,Bound::Open);
++    if(has_predecessor)return KeyRangeEnt::from_left(predecessor,Bound::Open);
++    return KeyRangeEnt::unbounded();
++}
++inline KeyRangeEnt graefe_unit(idx_key_t key,bool has_next,idx_key_t next) {
++    return has_next?KeyRangeEnt::half_open(key,next):KeyRangeEnt::from_left(key,Bound::Closed);
++}
++
+ inline void key_plan(const Operation& op,const KeyObservation& s,PolicyProtocol protocol,
+                      std::vector<KeyRequest>& plan) {
+     plan.clear();const bool scan=op.kind==OperationKind::RangeRead;
+     if(scan && op.key>=op.end_key)return;
+     const bool read=op.kind==OperationKind::Read || scan;
+     const auto kind=protocol==PolicyProtocol::PriorKey?LockKind::PriorKey:LockKind::NextKey;
+-    auto add=[&](LockMode mode,KeyRangeEnt range,LockKind k) {
+-        if(range.valid() && !range.empty())plan.push_back({mode,range,k});
++    auto add=[&](LockMode mode,KeyRangeEnt range,LockKind k,bool instant=false) {
++        if(range.valid() && !range.empty())plan.push_back({mode,range,k,instant});
+     };
+     const auto query=scan?KeyRangeEnt::half_open(op.key,op.end_key):KeyRangeEnt::point(op.key);
+     auto interval=[&](bool has_left,idx_key_t left,bool has_right,idx_key_t right,Bound lb,Bound rb) {
+@@ -61,6 +86,126 @@ inline void key_plan(const Operation& op,const KeyObservation& s,PolicyProtocol
+         range.has_end=has_right;range.EndKey=right;range.end_bound=rb;return range;
+     };
+     const auto& n=s.lower;
++    if(protocol==PolicyProtocol::LometKrl) {
++        // Lomet VLDB 1993 Table 8: next-key KRL (k_{i-1}, k_i] named by k_i.
++        // RangeMode and KeyMode are independent components of one lock.
++        if(!scan) {
++            if(op.kind==OperationKind::Read) {
++                if(n.present)
++                    add(LockMode::LometIS_S,lomet_krl(n.has_predecessor,n.predecessor,op.key),LockKind::LometKeyRange);
++                else if(n.has_successor)
++                    add(LockMode::LometS_N,lomet_krl(n.has_predecessor,n.predecessor,n.successor),LockKind::LometKeyRange);
++                else
++                    add(LockMode::LometS_N,lomet_tail(n.has_predecessor,n.predecessor),LockKind::LometKeyRange);
++            } else if(op.kind==OperationKind::Update) {
++                // A missing key is protected like an insertion position.
++                add(n.present?LockMode::LometIU_X:LockMode::LometIIn_X,
++                    lomet_krl(n.has_predecessor,n.predecessor,op.key),LockKind::LometKeyRange);
++            } else if(op.kind==OperationKind::Insert) {
++                // Instant insert-intention over the old KRL (Table 8 Next Key).
++                if(n.has_successor)
++                    add(LockMode::LometIIn_N,lomet_krl(n.has_predecessor,n.predecessor,n.successor),
++                        LockKind::LometKeyRange,true);
++                else
++                    add(LockMode::LometIIn_N,lomet_tail(n.has_predecessor,n.predecessor),
++                        LockKind::LometKeyRange,true);
++                add(LockMode::LometIIn_X,lomet_krl(n.has_predecessor,n.predecessor,op.key),
++                    LockKind::LometKeyRange);
++            } else {
++                if(n.present) {
++                    add(LockMode::LometX_X,lomet_krl(n.has_predecessor,n.predecessor,op.key),
++                        LockKind::LometKeyRange,true);
++                    if(n.has_successor)
++                        add(LockMode::LometID_N,lomet_krl(n.has_predecessor,n.predecessor,n.successor),
++                            LockKind::LometKeyRange);
++                    else
++                        add(LockMode::LometID_N,lomet_tail(n.has_predecessor,n.predecessor),
++                            LockKind::LometKeyRange);
++                } else {
++                    add(LockMode::LometIIn_X,lomet_krl(n.has_predecessor,n.predecessor,op.key),
++                        LockKind::LometKeyRange);
++                }
++            }
++            return;
++        }
++        // Every KRL intersecting [lo, hi) is shared, including the boundary
++        // KRL named by the first key >= hi (Lomet's known boundary over-lock).
++        bool any=false;idx_key_t last_upper=0;
++        auto add_krl=[&](idx_key_t upper,bool has_predecessor,idx_key_t predecessor) {
++            if(any && upper==last_upper)return;
++            any=true;last_upper=upper;
++            add(LockMode::LometS_N,lomet_krl(has_predecessor,predecessor,upper),LockKind::LometKeyRange);
++        };
++        if(n.present) add_krl(op.key,n.has_predecessor,n.predecessor);
++        else if(n.has_successor) add_krl(n.successor,n.has_predecessor,n.predecessor);
++        for(std::size_t i=0;i<s.keys.size();++i) {
++            const bool has_predecessor=i?true:n.has_predecessor;
++            const idx_key_t predecessor=i?s.keys[i-1]:n.predecessor;
++            add_krl(s.keys[i],has_predecessor,predecessor);
++        }
++        const auto& u=s.upper;
++        if(u.present) add_krl(op.end_key,u.has_predecessor,u.predecessor);
++        else if(u.has_successor) add_krl(u.successor,u.has_predecessor,u.predecessor);
++        else {
++            bool has_predecessor=false;idx_key_t predecessor=0;
++            if(!s.keys.empty()){has_predecessor=true;predecessor=s.keys.back();}
++            else if(n.has_predecessor){has_predecessor=true;predecessor=n.predecessor;}
++            add(LockMode::LometS_N,lomet_tail(has_predecessor,predecessor),LockKind::LometKeyRange);
++        }
++        return;
++    }
++    if(protocol==PolicyProtocol::GraefeModes) {
++        // Graefe TODS 2010 Figure 8: orthogonal (KeyMode, GapMode) on the
++        // prior key and the open gap (k, next(k)). A gap-only mode protects
++        // absence without locking an existing key.
++        if(!scan) {
++            if(op.kind==OperationKind::Read) {
++                if(n.present) add(LockMode::GraefeSN,KeyRangeEnt::point(op.key),LockKind::GraefeKeyRange);
++                else add(LockMode::GraefeNS,graefe_gap(n.has_predecessor,n.predecessor,
++                    n.has_successor,n.successor),LockKind::GraefeKeyRange);
++            } else if(op.kind==OperationKind::Update) {
++                if(n.present) add(LockMode::GraefeXN,KeyRangeEnt::point(op.key),LockKind::GraefeKeyRange);
++                else add(LockMode::GraefeNX,graefe_gap(n.has_predecessor,n.predecessor,
++                    n.has_successor,n.successor),LockKind::GraefeKeyRange);
++            } else if(op.kind==OperationKind::Insert) {
++                // The index applies inserts at commit and hides uncommitted
++                // keys, so this implementation retains the gap-X position
++                // until commit; Graefe's ghost-key design would need only the
++                // new key's XN lock here.
++                add(LockMode::GraefeNX,graefe_gap(n.has_predecessor,n.predecessor,
++                    n.has_successor,n.successor),LockKind::GraefeKeyRange);
++                add(LockMode::GraefeXN,KeyRangeEnt::point(op.key),LockKind::GraefeKeyRange);
++            } else {
++                if(n.present) {
++                    add(LockMode::GraefeX,graefe_unit(op.key,n.has_successor,n.successor),
++                        LockKind::GraefeKeyRange);
++                    add(LockMode::GraefeNX,graefe_gap(n.has_predecessor,n.predecessor,true,op.key),
++                        LockKind::GraefeKeyRange);
++                } else {
++                    add(LockMode::GraefeNX,graefe_gap(n.has_predecessor,n.predecessor,
++                        n.has_successor,n.successor),LockKind::GraefeKeyRange);
++                }
++            }
++            return;
++        }
++        if(s.keys.empty()) {
++            add(LockMode::GraefeNS,graefe_gap(n.has_predecessor,n.predecessor,
++                n.has_successor,n.successor),LockKind::GraefeKeyRange);
++            return;
++        }
++        if(!n.present)
++            add(LockMode::GraefeNS,graefe_gap(n.has_predecessor,n.predecessor,
++                n.has_successor,n.successor),LockKind::GraefeKeyRange);
++        const auto& u=s.upper;
++        for(std::size_t i=0;i<s.keys.size();++i) {
++            bool has_next=false;idx_key_t next=0;
++            if(i+1<s.keys.size()){has_next=true;next=s.keys[i+1];}
++            else if(u.present){has_next=true;next=op.end_key;}
++            else if(u.has_successor){has_next=true;next=u.successor;}
++            add(LockMode::GraefeS,graefe_unit(s.keys[i],has_next,next),LockKind::GraefeKeyRange);
++        }
++        return;
++    }
+     if(!scan) {
+         if(protocol==PolicyProtocol::Gap) {
+             const auto gap=interval(n.has_predecessor,n.predecessor,n.has_successor,n.successor,Bound::Open,Bound::Open);
+diff --git a/src/txn/leaf_hierarchy.h b/src/txn/leaf_hierarchy.h
+index 557605b..d770d87 100644
+--- a/src/txn/leaf_hierarchy.h
++++ b/src/txn/leaf_hierarchy.h
+@@ -73,6 +73,42 @@ inline bool leaf_plan(BTreeIndex& index,const TransactionTrace& txn,std::vector<
+     });
+     return true;
+ }
++// Leaf-only strict 2PL for the compact executor. Scans hold S on every real
++// covered leaf; point writes hold X on their leaf and X on the row; point reads
++// hold IS on their leaf and S on the row. A split needs X on the leaf being
++// split, so a scan S excludes every insert into a covered leaf, and an insert X
++// excludes every scan of that leaf. Erase holds the index root guard exclusively
++// and unlinks only empty pages, so it cannot publish rows in a held leaf range.
++// Ancestor intents are unnecessary here: internal splits and root collapse
++// change neither leaf identity, leaf fences nor row membership.
++inline bool leaf_only_plan(BTreeIndex& index,const TransactionTrace& txn,
++                           std::vector<LeafSpan>& scratch,std::vector<HierarchyRequest>& plan) {
++    plan.clear();
++    auto add=[&](LockMode mode,std::uint64_t id,LockKind kind,unsigned phase) {
++        auto found=std::find_if(plan.begin(),plan.end(),[&](const HierarchyRequest& r){return r.kind==kind && r.range.StartKey==id;});
++        if(found!=plan.end()){found->mode=lock_mode_join(found->mode,mode);return;}
++        if(plan.size()==plan.capacity())throw std::runtime_error("leaf plan workspace capacity");
++        plan.push_back({mode,KeyRangeEnt::point(id),kind,phase});
++    };
++    for(const auto& op:txn.operations) {
++        const bool scan=op.kind==OperationKind::RangeRead;
++        if(scan && op.key>=op.end_key)continue;
++        const bool write=op.kind!=OperationKind::Read && !scan;
++        const auto range=scan?KeyRangeEnt::half_open(op.key,op.end_key):KeyRangeEnt::point(op.key);
++        if(!index.leaf_cover_into(range,scratch))return false;
++        const auto leaf_mode=write?LockMode::X:scan?LockMode::S:LockMode::IS;
++        // An empty tree has no physical leaf; a synthetic sentinel keeps the
++        // first insert ordered with concurrent scans of the empty predicate.
++        if(scratch.empty())add(leaf_mode,0,LockKind::Node,1);
++        else for(const auto& leaf:scratch)add(leaf_mode,leaf.id,LockKind::Node,1);
++        if(!scan)add(write?LockMode::X:LockMode::S,op.key,LockKind::Record,
++                     std::numeric_limits<unsigned>::max());
++    }
++    std::sort(plan.begin(),plan.end(),[](const HierarchyRequest& a,const HierarchyRequest& b){
++        return a.phase!=b.phase?a.phase<b.phase:a.range.StartKey<b.range.StartKey;
++    });
++    return true;
++}
+ inline bool covers_hierarchy_plan(const std::vector<HierarchyRequest>& held,
+                                  const std::vector<HierarchyRequest>& current) {
+     for(const auto& r:current) {
+diff --git a/src/txn/policy_workload.cpp b/src/txn/policy_workload.cpp
+index d80951e..a810819 100644
+--- a/src/txn/policy_workload.cpp
++++ b/src/txn/policy_workload.cpp
+@@ -38,6 +38,10 @@ struct Worker {
+ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& physical,const WorkloadTrace& trace,const PolicyRunConfig& cfg,std::size_t worker_threads) {
+     if((cfg.protocol==PolicyProtocol::None && cfg.wait_policy!=WaitPolicy::NoWait) ||
+        !worker_threads || !cfg.max_attempts || !cfg.wait_timeout_ms || cfg.wait_timeout_ms>600000)throw std::invalid_argument("invalid retry/wait bound");
++    // Lomet's instant checks are granted and released at the physical table;
++    // the TCP compatibility coordinator would keep stale wait-graph entries.
++    if(cfg.protocol==PolicyProtocol::LometKrl && (!cfg.coordinator_host.empty() || cfg.txn_state_port))
++        throw std::invalid_argument("Lomet instant locks require the local in-process coordinator");
+     if(dynamic_cast<BTreeGriffin*>(&index) && cfg.protocol!=PolicyProtocol::Griffin)
+         throw std::invalid_argument("Griffin hybrid index requires Griffin phantom and record protocol");
+     const bool conversions=cfg.hierarchy_escalation_threshold || cfg.hierarchy_deescalate_after;
+@@ -106,7 +110,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
+     std::vector<std::vector<IndexMutation>> writes(count);
+     std::vector<std::vector<KeyValue>> scans(count),rechecks(count);
+     std::vector<std::vector<KeyRangeEnt>> record_requests(count);
+-    const bool classic=cfg.protocol==PolicyProtocol::Gap || cfg.protocol==PolicyProtocol::NextKey || cfg.protocol==PolicyProtocol::PriorKey;
++    const bool classic=cfg.protocol==PolicyProtocol::Gap || cfg.protocol==PolicyProtocol::NextKey ||
++        cfg.protocol==PolicyProtocol::PriorKey || cfg.protocol==PolicyProtocol::LometKrl ||
++        cfg.protocol==PolicyProtocol::GraefeModes;
+     std::vector<detail::KeyObservation> key_before(count),key_after(count);
+     std::vector<std::vector<detail::KeyRequest>> key_plans(count);
+     const auto scan_capacity=trace.config().range_length;
+@@ -262,9 +268,19 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
+                 auto acquire_key_plan=[&]() {
+                     auto& plan=key_plans[worker];auto& ranges=record_requests[worker];
+                     for(std::size_t first=0;first<plan.size();) {
++                        if(plan[first].instant) {
++                            // Lomet insert/delete checks: grant, observe, release.
++                            const auto request=plan[first];
++                            if(!acquire(request.mode,request.range,request.kind))return false;
++                            if(physical.unlock(id,request.range,request.kind)!=RCOK) {
++                                outcome=TxnResult::Error;return false;
++                            }
++                            ++first;continue;
++                        }
+                         const auto mode=plan[first].mode;const auto kind=plan[first].kind;
+                         ranges.clear();std::size_t last=first;
+-                        while(last<plan.size() && plan[last].mode==mode && plan[last].kind==kind)
++                        while(last<plan.size() && !plan[last].instant &&
++                              plan[last].mode==mode && plan[last].kind==kind)
+                             ranges.push_back(plan[last++].range);
+                         if(!acquire_batch(mode,ranges,kind))return false;
+                         first=last;
+diff --git a/src/txn/record_workload.cpp b/src/txn/record_workload.cpp
+index f9586f2..8a77979 100644
+--- a/src/txn/record_workload.cpp
++++ b/src/txn/record_workload.cpp
+@@ -6,6 +6,7 @@
+ #include "compact_hierarchy_plan.h"
+ #include "compact_exact_plan.h"
+ #include "key_range_plan.h"
++#include "leaf_hierarchy.h"
+ #include "txn/coroutine.h"
+ #include <atomic>
+ #include <condition_variable>
+@@ -26,6 +27,9 @@ struct Worker {
+ 
+ template<WaitPolicy Policy,bool Profile,bool Statistics,PolicyProtocol Protocol=PolicyProtocol::Record>
+ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const PolicyRunConfig& cfg) {
++    constexpr bool Leaf=Protocol==PolicyProtocol::LeafRange;
++    constexpr bool TreeTable=Protocol==PolicyProtocol::Hierarchy || Leaf;
++    constexpr std::size_t leaf_atoms=1u<<18;
+     const auto total=trace.transactions().size();
+     if(!total)return {};
+     if(cfg.retry_backoff!="off" && cfg.retry_backoff!="adaptive")throw std::invalid_argument("retry-backoff must be off or adaptive");
+@@ -39,7 +43,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+        cfg.coroutine_stack_bytes<65536 || cfg.coroutine_stack_bytes>16777216 || cfg.warmup_seconds>600000 ||
+        (!cfg.use_coroutines && cfg.coroutines!=1) || cfg.txn_state_port || !cfg.coordinator_host.empty() ||
+        cfg.shared_local_state || cfg.native_object_locks || cfg.deneva_insert_behavior ||
+-       cfg.leaf_hierarchy || cfg.dag_hierarchy || cfg.separator_hierarchy ||
++       cfg.leaf_hierarchy!=Leaf || cfg.dag_hierarchy || cfg.separator_hierarchy ||
+        cfg.hierarchy_escalation_threshold || cfg.hierarchy_deescalate_after)
+         throw std::invalid_argument("invalid compact record execution configuration");
+     if(!Profile && !cfg.histogram_path.empty())throw std::invalid_argument("record latency disabled with histogram output");
+@@ -67,6 +71,13 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+     if constexpr(Protocol==PolicyProtocol::Hierarchy) {
+         hierarchy_plans=std::make_unique<detail::CompactHierarchyPlans>(trace,cfg.hierarchy_implicit_root);
+         hierarchy=std::make_unique<HierarchyLockTable>(hierarchy_plans->nodes,count,Policy,cfg.hierarchy_padded);
++    } else if constexpr(Leaf) {
++        // Real leaves are named by physical page identity. Identities are dense
++        // and grow with splits; the fixed atom array is a hash into it, so an
++        // exhausted range can only add false conflicts, never miss one.
++        hierarchy=std::make_unique<HierarchyLockTable>(leaf_atoms,count,Policy,false);
++        records=std::make_unique<RecordLockTable>(trace.config().key_count,std::move(sparse),count,
++                                                 workload_key_scale(trace.config()));
+     } else if constexpr(Protocol==PolicyProtocol::ExactRange) {
+         exact_plans=std::make_unique<detail::CompactExactPlans>(trace);
+         records=std::make_unique<RecordLockTable>(exact_plans->nodes,std::vector<idx_key_t>{},count);
+@@ -89,10 +100,10 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+         }
+         classic=std::make_unique<ClassicLockTable>(std::move(coordinates),count,Protocol);
+     }
+-    using Authority=std::conditional_t<Protocol==PolicyProtocol::Hierarchy,HierarchyLockTable,RecordLockTable>;
++    using Authority=std::conditional_t<TreeTable,HierarchyLockTable,RecordLockTable>;
+     using Client=typename Authority::Client;
+     Authority& table=[&]()->Authority& {
+-        if constexpr(Protocol==PolicyProtocol::Hierarchy)return *hierarchy;
++        if constexpr(TreeTable)return *hierarchy;
+         else return classic?classic->authority():*records;
+     }();
+     std::size_t held_budget=0;
+@@ -111,6 +122,9 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+     if constexpr(Protocol==PolicyProtocol::ExactRange)held_budget=std::min(cfg.lock_budget,exact_plans->max_locks);
+     std::vector<std::unique_ptr<Client>> clients;
+     for(std::size_t w=0;w<count;++w)clients.emplace_back(new Client(table,w,held_budget));
++    std::vector<std::unique_ptr<RecordLockTable::Client>> record_clients;
++    if constexpr(Leaf)for(std::size_t w=0;w<count;++w)
++        record_clients.emplace_back(new RecordLockTable::Client(*records,w,std::max<std::size_t>(maxops,1)));
+     std::vector<Worker> parts(count);
+     if constexpr(Profile)for(auto& part:parts) {
+         part.attempt=std::make_unique<LatencyHistogram>();part.logical=std::make_unique<LatencyHistogram>();
+@@ -125,7 +139,8 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+     // Keep a tiny attempt-local list of successfully protected scan queries.
+     std::vector<std::vector<std::pair<idx_key_t,idx_key_t>>> protected_scans;
+     std::vector<std::vector<Operation>> scan_fragments;
+-    if constexpr(Protocol==PolicyProtocol::NextKey || Protocol==PolicyProtocol::PriorKey || Protocol==PolicyProtocol::Gap) {
++    if constexpr(Protocol==PolicyProtocol::NextKey || Protocol==PolicyProtocol::PriorKey ||
++                 Protocol==PolicyProtocol::Gap || Protocol==PolicyProtocol::GraefeModes) {
+         protected_scans.resize(count);
+         for(auto& v:protected_scans)v.reserve(maxops);
+         scan_fragments.resize(count);
+@@ -134,7 +149,21 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+     for(auto& v:writes)v.reserve(maxops);
+     for(auto& v:scans)v.reserve(trace.config().range_length);
+     for(auto& v:rechecks)v.reserve(trace.config().range_length);
+-    if constexpr(Protocol!=PolicyProtocol::Record && Protocol!=PolicyProtocol::Hierarchy && Protocol!=PolicyProtocol::ExactRange)for(std::size_t w=0;w<count;++w) {
++    std::vector<std::vector<LeafSpan>> leaf_scratch;
++    std::vector<std::vector<detail::HierarchyRequest>> leaf_plans,leaf_checks;
++    if constexpr(Leaf) {
++        const auto scan_capacity=trace.config().range_length;
++        if(scan_capacity>SIZE_MAX/64-2 || (maxops && 64*(scan_capacity+2)>SIZE_MAX/maxops))
++            throw std::invalid_argument("leaf plan workspace overflow");
++        const auto capacity=std::max<std::size_t>(cfg.lock_budget+1,maxops*64*(scan_capacity+2)+1);
++        leaf_scratch.resize(count);leaf_plans.resize(count);leaf_checks.resize(count);
++        for(std::size_t w=0;w<count;++w) {
++            leaf_scratch[w].reserve(64*(scan_capacity+2));
++            leaf_plans[w].reserve(capacity);leaf_checks[w].reserve(capacity);
++        }
++    }
++    if constexpr(Protocol!=PolicyProtocol::Record && Protocol!=PolicyProtocol::Hierarchy &&
++                 Protocol!=PolicyProtocol::ExactRange && !Leaf)for(std::size_t w=0;w<count;++w) {
+         before[w].keys.reserve(trace.config().range_length);
+         after[w].keys.reserve(trace.config().range_length);
+         key_plans[w].reserve(2*trace.config().range_length+8);
+@@ -153,6 +182,29 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+     auto work=[&](std::size_t worker) {
+         auto& p=parts[worker];auto& s=p.stats;auto& m=s.policy;
+         auto& client=*clients[worker];auto& pending=writes[worker];
++        RecordLockTable::Client* record_client=nullptr;
++        if constexpr(Leaf)record_client=record_clients[worker].get();
++        // A leaf transaction owns state in both tables; every lifecycle step
++        // must complete on both before data can become visible.
++        auto txn_check=[&]() -> TxnResult {
++            auto result=client.check();
++            if constexpr(Leaf)if(result==TxnResult::Ok)result=record_client->check();
++            return result;
++        };
++        auto txn_prepare=[&]() -> TxnResult {
++            auto result=client.template prepare_commit<Policy>();
++            if constexpr(Leaf)if(result==TxnResult::Ok)result=record_client->template prepare_commit<Policy>();
++            return result;
++        };
++        auto txn_finish=[&] {
++            if constexpr(Leaf)record_client->finish();
++            client.finish();
++        };
++        auto txn_capacity=[&] {
++            bool aborted=client.capacity_abort();
++            if constexpr(Leaf)aborted=record_client->capacity_abort()||aborted;
++            return aborted;
++        };
+         detail::RetryBackoff backoff(worker,cfg.retry_backoff=="adaptive",
+             Protocol==PolicyProtocol::Hierarchy && Policy==WaitPolicy::NoWait?6:2);
+         bool arrived=false,active_attempt=false;
+@@ -170,7 +222,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+                     if(logical_start>=deadline)break;
+                     ++m.logical_started;
+                     const auto& txn=trace.transactions()[i%total];
+-                    std::uint64_t age=0,retries=0;
++                    std::uint64_t age=0,record_age=0,retries=0;
+                     bool completed=false,hard=false,attempted=false;
+                     for(std::uint64_t attempt=0;attempt<cfg.max_attempts && !stopped.load(std::memory_order_relaxed);++attempt) {
+                         const auto attempt_start=Clock::now();
+@@ -181,7 +233,17 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+                         if(timed)budget=std::min<std::uint64_t>(budget,ns(deadline-attempt_start));
+                         // No-wait never compares transaction ages. Avoid the
+                         // shared age cache line in the specialized key path.
+-                        const auto begun=[&] {
++                        const auto begun=[&]() -> PolicyReply {
++                            if constexpr(Leaf) {
++                                // Each authority assigns its own first age; the
++                                // same value is reused on every retry attempt.
++                                const auto first=record_client->begin(record_age,budget);
++                                if(first.result!=TxnResult::Ok)return first;
++                                record_age=first.age;
++                                const auto second=client.begin(age,budget);
++                                if(second.result!=TxnResult::Ok){record_client->finish();return second;}
++                                return second;
++                            }
+                             if constexpr(Protocol!=PolicyProtocol::Record && Policy==WaitPolicy::NoWait)
+                                 return client.begin_unordered(budget);
+                             else return client.begin(age,budget);
+@@ -191,7 +253,8 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+                         const auto attempt_deadline=std::min(client.deadline(),deadline);
+                         TxnResult outcome=TxnResult::Ok;
+                         pending.clear();
+-                        if constexpr(Protocol==PolicyProtocol::NextKey || Protocol==PolicyProtocol::PriorKey || Protocol==PolicyProtocol::Gap)
++                        if constexpr(Protocol==PolicyProtocol::NextKey || Protocol==PolicyProtocol::PriorKey ||
++                                     Protocol==PolicyProtocol::Gap || Protocol==PolicyProtocol::GraefeModes)
+                             protected_scans[worker].clear();
+                         auto own_write=[&](idx_key_t key)->const IndexMutation* {
+                             for(auto it=pending.rbegin();it!=pending.rend();++it)if(it->key==key)return &*it;
+@@ -234,15 +297,45 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+                             }
+                             if constexpr(Profile)p.call->add(ns(Clock::now()-lock_start));
+                         }
++                        if constexpr(Leaf) {
++                            Clock::time_point lock_start;if constexpr(Profile)lock_start=Clock::now();
++                            auto& plan=leaf_plans[worker];auto& check=leaf_checks[worker];
++                            if(!detail::leaf_only_plan(index,txn,leaf_scratch[worker],plan))outcome=TxnResult::Error;
++                            else {
++                                unsigned acquired=0;
++                                for(const auto& request:plan) {
++                                    if((acquired++&31)==0){outcome=txn_check();if(outcome!=TxnResult::Ok)break;}
++                                    if constexpr(Statistics)++s.lock_acquires;
++                                    if(request.kind==LockKind::Record) {
++                                        auto* atom=records->locate(request.range.StartKey);
++                                        if(!atom){outcome=TxnResult::Error;break;}
++                                        const auto reply=record_client->template acquire<Policy>(*atom,request.mode);
++                                        outcome=reply.result;
++                                        if constexpr(Profile)if(reply.wait_ns)p.wait->add(reply.wait_ns);
++                                    } else {
++                                        const auto reply=client.template acquire<Policy>(
++                                            static_cast<std::size_t>(request.range.StartKey%leaf_atoms),request.mode);
++                                        outcome=reply.result;
++                                        if constexpr(Profile)if(reply.wait_ns)p.wait->add(reply.wait_ns);
++                                    }
++                                    if(outcome!=TxnResult::Ok)break;
++                                }
++                                if(outcome==TxnResult::Ok) {
++                                    if(!detail::leaf_only_plan(index,txn,leaf_scratch[worker],check))outcome=TxnResult::Error;
++                                    else if(!detail::covers_hierarchy_plan(plan,check))outcome=TxnResult::Conflict;
++                                }
++                            }
++                            if constexpr(Profile)p.call->add(ns(Clock::now()-lock_start));
++                        }
+                         for(const auto& op:txn.operations) {
+                             if(outcome!=TxnResult::Ok)break;
+                             const auto call_start=Clock::now();
+                             if(call_start>=attempt_deadline){outcome=TxnResult::Deadline;break;}
+                             if constexpr(Policy==WaitPolicy::WoundWait) {
+-                                outcome=client.check();if(outcome!=TxnResult::Ok)break;
++                                outcome=txn_check();if(outcome!=TxnResult::Ok)break;
+                             }
+                             if constexpr(Statistics)++s.operations;
+-                            if constexpr(Protocol==PolicyProtocol::Hierarchy || Protocol==PolicyProtocol::ExactRange) {
++                            if constexpr(Protocol==PolicyProtocol::Hierarchy || Protocol==PolicyProtocol::ExactRange || Leaf) {
+                                 // ExactRange prelocks the exact interval partition;
+                                 // Hierarchy prelocks covering buckets. Both protect empty gaps.
+                                 // The preacquired bucket S/SIX protects scan
+@@ -435,7 +528,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+                                 }
+                             }
+                         }
+-                        if(outcome==TxnResult::Ok)outcome=client.template prepare_commit<Policy>();
++                        if(outcome==TxnResult::Ok)outcome=txn_prepare();
+                         if(outcome==TxnResult::Ok && !pending.empty()) {
+                             if(!index.healthy())throw std::runtime_error("data backend unhealthy before record commit");
+                             const auto rc=index.apply_batch(pending);
+@@ -444,9 +537,9 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+                         }
+                         Clock::time_point release_start;
+                         if constexpr(Profile)release_start=Clock::now();
+-                        client.finish();active_attempt=false;
++                        txn_finish();active_attempt=false;
+                         if constexpr(Profile)p.release->add(ns(Clock::now()-release_start));
+-                        if(client.capacity_abort())++s.lock_capacity_aborts;
++                        if(txn_capacity())++s.lock_capacity_aborts;
+                         if(outcome==TxnResult::Error){++s.lock_errors;++s.failed_transactions;hard=true;stopped=true;break;}
+                         if(outcome==TxnResult::Ok) {
+                             ++s.committed;completed=true;
+@@ -459,7 +552,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+                         if(outcome==TxnResult::Wounded)++m.wound_aborts;
+                         if(outcome==TxnResult::Deadline)++m.deadline_aborts;
+                         if(attempt+1==cfg.max_attempts)++m.retry_exhausted;
+-                        else if(!client.capacity_abort()) {
++                        else if(!txn_capacity()) {
+                             // finish() above has released every lock. A failed
+                             // context must not immediately attack the winner.
+                             const auto paused=backoff.pause(attempt+1,deadline);
+@@ -478,7 +571,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+             if(warmup) {
+                 run_phase();const auto warm_stats=s;
+                 p.stats=RunStats{};
+-                if constexpr(Protocol==PolicyProtocol::Hierarchy)client.reset_metrics();
++                if constexpr(TreeTable)client.reset_metrics();
+                 if constexpr(Profile) {
+                     *p.attempt=LatencyHistogram{};*p.logical=LatencyHistogram{};
+                     *p.wait=LatencyHistogram{};*p.call=LatencyHistogram{};*p.release=LatencyHistogram{};
+@@ -491,7 +584,7 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+             if(!timed)cursor=worker;
+             run_phase();
+         } catch(const std::exception&) {
+-            table.poison();stopped=true;++s.index_errors;
++            table.poison();if constexpr(Leaf)records->poison();stopped=true;++s.index_errors;
+             if(active_attempt){++s.failed_transactions;++m.logical_failed;}
+             if(!arrived){arrived=true;arrive(1);}
+             if(warmup && phase.load()<2)arrive(2);
+@@ -546,11 +639,20 @@ RunStats run_record_impl(BTreeIndex& index,const WorkloadTrace& trace,const Poli
+     if(exact_plans)pm.exact_plan_bytes=exact_plans->plan_bytes;
+     pm.record_state_bytes=table.state_bytes();
+     for(const auto& client:clients)pm.record_held_bytes+=client->held_bytes();
+-    if constexpr(Protocol==PolicyProtocol::Hierarchy) {
+-        pm.hierarchy_lease_bytes=table.lease_bytes();pm.hierarchy_plan_bytes=hierarchy_plans->plan_bytes;
++    if constexpr(TreeTable) {
++        pm.hierarchy_lease_bytes=table.lease_bytes();
++        pm.hierarchy_lock_bytes=table.lock_bytes();pm.hierarchy_state_bytes=table.state_bytes();
++        if constexpr(Protocol==PolicyProtocol::Hierarchy)pm.hierarchy_plan_bytes=hierarchy_plans->plan_bytes;
+         for(const auto& client:clients)pm.hierarchy_cas_retries+=client->cas_retries();
+     }
++    if constexpr(Leaf) {
++        pm.record_lock_bytes=records->lock_bytes();pm.record_directory_bytes=records->directory_bytes();
++        pm.record_state_bytes=records->state_bytes();
++        for(const auto& client:record_clients)pm.record_held_bytes+=client->held_bytes();
++        for(const auto& client:clients)pm.record_held_bytes+=client->held_bytes();
++    }
+     if(!table.empty() && table.healthy())++result.lock_release_failures;
++    if constexpr(Leaf)if(!records->empty() && records->healthy())++result.lock_release_failures;
+     pm.warmup_elapsed_ns=warmup_elapsed;
+     for(const auto& scheduler:schedulers)pm.coroutine_switches+=scheduler->switches();
+     LatencyHistogram attempt,logical,wait,call,release;
+@@ -630,6 +732,7 @@ RunStats run_compact_key_workload(BTreeIndex& index,const WorkloadTrace& trace,c
+         CASE(PolicyProtocol::NextKey);
+         CASE(PolicyProtocol::Gap);
+         CASE(PolicyProtocol::PriorKey);
++        CASE(PolicyProtocol::GraefeModes);
+         default:break;
+     }
+ #undef CASE
+@@ -658,4 +761,15 @@ RunStats run_compact_hierarchy_workload(BTreeIndex& index,const WorkloadTrace& t
+ #undef RUN_H
+     throw std::invalid_argument("invalid hierarchy wait policy");
+ }
++RunStats run_compact_leaf_workload(BTreeIndex& index,const WorkloadTrace& trace,const PolicyRunConfig& cfg) {
++#define RUN_L(P) return cfg.hierarchy_latency ? (cfg.hierarchy_statistics ? run_record_impl<P,true,true,PolicyProtocol::LeafRange>(index,trace,cfg) : run_record_impl<P,true,false,PolicyProtocol::LeafRange>(index,trace,cfg)) : \
++    (cfg.hierarchy_statistics ? run_record_impl<P,false,true,PolicyProtocol::LeafRange>(index,trace,cfg) : run_record_impl<P,false,false,PolicyProtocol::LeafRange>(index,trace,cfg))
++    switch(cfg.wait_policy) {
++        case WaitPolicy::NoWait:RUN_L(WaitPolicy::NoWait);
++        case WaitPolicy::WaitDie:RUN_L(WaitPolicy::WaitDie);
++        case WaitPolicy::WoundWait:RUN_L(WaitPolicy::WoundWait);
++    }
++#undef RUN_L
++    throw std::invalid_argument("invalid leaf wait policy");
++}
+ } // namespace rrl
+diff --git a/test/classic_lock_table_test.cpp b/test/classic_lock_table_test.cpp
+index c2d84ca..e0f3489 100644
+--- a/test/classic_lock_table_test.cpp
++++ b/test/classic_lock_table_test.cpp
+@@ -72,6 +72,52 @@ template<WaitPolicy Policy>void phantom_and_wait(PolicyProtocol protocol) {
+     }
+     young.finish();CHECK(waiter.get().result==TxnResult::Ok);old.finish();CHECK(table.authority().empty());
+ }
++// Graefe's key/gap components are separate resources in the compact table.
++// The scan locks key 10 and the open gap (10,15); absence readers share the gap
++// while updates of the boundary keys only touch their point atoms.
++void graefe_compact_semantics() {
++    BTreeLatch tree;CHECK(tree.init(4)==RCOK);
++    std::uint64_t values[32]{};
++    for(idx_key_t key:{10,15,20}){values[key]=key;CHECK(tree.insert(key,&values[key])==RCOK);}
++    ClassicLockTable table({0,10,12,15,17,20,30},2,PolicyProtocol::GraefeModes);
++    ClassicLockTable::Client scan(table.authority(),0,64),writer(table.authority(),1,64);
++    detail::KeyObservation observation;std::vector<detail::KeyRequest> plan;
++    auto take=[&](ClassicLockTable::Client& client,const Operation& op) {
++        CHECK(detail::observe_keys(tree,op,observation));
++        detail::key_plan(op,observation,PolicyProtocol::GraefeModes,plan);
++        CHECK(!plan.empty());
++        for(const auto& request:plan) {
++            const auto r=table.acquire<WaitPolicy::NoWait>(client,request.mode,request.range,request.kind);
++            if(r.result!=TxnResult::Ok)return r.result;
++        }
++        return TxnResult::Ok;
++    };
++    CHECK(scan.begin_unordered(budget).result==TxnResult::Ok);
++    CHECK(writer.begin_unordered(budget).result==TxnResult::Ok);
++    // Scan [10,20) holds point 10 + gap (10,15) + point 15 + gap (15,20).
++    CHECK(take(scan,{OperationKind::RangeRead,10,20,0})==TxnResult::Ok);
++    // Any insertion inside the predicate conflicts on the containing gap.
++    CHECK(take(writer,{OperationKind::Insert,12,0,1})==TxnResult::Conflict);
++    CHECK(take(writer,{OperationKind::Insert,17,0,1})==TxnResult::Conflict);
++    // Existing rows are protected by their point atoms.
++    CHECK(take(writer,{OperationKind::Update,15,0,9})==TxnResult::Conflict);
++    // 20 is the open end of the scan: its point and the gap after it are free.
++    CHECK(take(writer,{OperationKind::Update,20,0,9})==TxnResult::Ok);
++    writer.finish();
++    // A missing-key reader shares the gap; boundary updates stay independent.
++    CHECK(writer.begin_unordered(budget).result==TxnResult::Ok);
++    CHECK(take(writer,{OperationKind::Read,17,0,0})==TxnResult::Ok);
++    CHECK(take(writer,{OperationKind::Update,10,0,9})==TxnResult::Conflict);
++    writer.finish();
++    scan.finish();
++    CHECK(table.authority().empty());
++    // After the scan releases, the insertion takes the gap X.
++    CHECK(writer.begin_unordered(budget).result==TxnResult::Ok);
++    CHECK(take(writer,{OperationKind::Insert,17,0,17})==TxnResult::Ok);
++    CHECK(tree.insert(17,&values[17])==RCOK);
++    writer.finish();
++    CHECK(table.authority().empty()&&tree.validate());
++}
+ void executor_equivalence() {
+     WorkloadConfig config;config.key_count=32;config.transaction_count=1;config.threads=1;config.range_length=32;
+     const std::vector<Operation> ops={{OperationKind::RangeRead,0,32,0},
+@@ -80,7 +126,7 @@ void executor_equivalence() {
+         {OperationKind::Insert,10,0,100},{OperationKind::Read,15,0,0},
+         {OperationKind::Insert,UINT64_MAX,0,9},{OperationKind::Read,UINT64_MAX,0,0}};
+     const auto trace=WorkloadTrace::from_transactions(config,{{1,ops}});
+-    for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey})
++    for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey,PolicyProtocol::GraefeModes})
+         for(auto policy:{WaitPolicy::NoWait,WaitPolicy::WaitDie,WaitPolicy::WoundWait}) {
+             BTreeLatch a,b;a.init(4);b.init(4);LockManager generic;
+             PolicyRunConfig cfg;cfg.protocol=protocol;cfg.wait_policy=policy;cfg.use_coroutines=false;
+@@ -137,7 +183,7 @@ void nested_scan_equivalence() {
+             {OperationKind::Insert,5,0,500},{OperationKind::RangeRead,0,32,0}}},
+         {2,{{OperationKind::RangeRead,18,25,0},{OperationKind::RangeRead,19,24,0},
+             {OperationKind::Delete,20,0,0},{OperationKind::RangeRead,19,24,0}}}});
+-    for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey})
++    for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey,PolicyProtocol::GraefeModes})
+         for(auto policy:{WaitPolicy::NoWait,WaitPolicy::WaitDie,WaitPolicy::WoundWait}) {
+             BTreeLatch a,b;a.init(4);b.init(4);LockManager locks;
+             PolicyRunConfig cfg;cfg.protocol=protocol;cfg.wait_policy=policy;cfg.use_coroutines=false;
+@@ -186,6 +232,7 @@ void validation_and_membership() {
+ int main() {try {
+     differential();
+     validation_and_membership();
++    graefe_compact_semantics();
+     for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey}) {
+         phantom_and_wait<WaitPolicy::WaitDie>(protocol);phantom_and_wait<WaitPolicy::WoundWait>(protocol);
+     }
+diff --git a/test/compact_hierarchy_runner_test.py b/test/compact_hierarchy_runner_test.py
+index 98f89d3..46236fb 100644
+--- a/test/compact_hierarchy_runner_test.py
++++ b/test/compact_hierarchy_runner_test.py
+@@ -37,6 +37,20 @@ row=run('compact',threads=2,extra=('--duration','1'));assert int(row['elapsed_ns
+ run('compact',extra=('--lock-budget','1'))
+ run('compact',threads=65,ok=False)
+ assert run('auto',threads=65,extra=('--keys','65536','--max-attempts','1'))['hierarchy_lock_table']=='generic'
++# Real-leaf strict 2PL: per-attempt plans, four-mode leaf table plus per-key
++# record atoms. The generic object executor must produce the same serial result.
++for policy in ('no-wait','wait-die','wound-wait'):
++    leaf=('--hierarchy-layout','leaf','--ycsb-insert-behavior','legacy-upsert')
++    baseline=run('generic',policy,extra=leaf)
++    actual=run('compact',policy,extra=leaf)
++    assert actual['hierarchy_lock_table']=='compact-leaf'
++    assert actual['hierarchy_layout']=='leaf'
++    for field in ('committed','checksum','rows_found','range_reads','inserts'):
++        assert actual[field]==baseline[field],(policy,field,actual[field],baseline[field])
++run('compact',policy='wait-die',threads=4,extra=('--hierarchy-layout','leaf','--ycsb-insert-behavior','legacy-upsert'))
++run('compact',policy='wait-die',threads=2,extra=('--hierarchy-layout','leaf','--ycsb-insert-behavior','legacy-upsert','--execution-mode','coroutines','--coroutines','2'))
++run('compact',policy='wait-die',extra=('--hierarchy-layout','leaf','--ycsb-insert-behavior','deneva'))
++run('compact',ok=False,extra=('--hierarchy-layout','leaf','--hierarchy-lock-table','generic','--ycsb-insert-behavior','deneva'))
+ for extra in (('--cc','record-2pl'),('--hierarchy-escalation-threshold','2'),('--hierarchy-deescalate-after','2')):
+     run('compact',extra=extra,ok=False)
+ with tempfile.TemporaryDirectory() as d:
+diff --git a/test/compact_key_runner_test.py b/test/compact_key_runner_test.py
+index 49bbc6a..a2a7179 100644
+--- a/test/compact_key_runner_test.py
++++ b/test/compact_key_runner_test.py
+@@ -21,7 +21,7 @@ def run(backend,cc,policy='no-wait',threads=1,extra=(),ok=True):
+     assert int(row['transactions'])==int(row['committed'])+int(row['aborted'])
+     assert int(row['transactions'])==int(row['logical_started'])+int(row['retries'])
+     return row
+-for cc in ('next-key','gap-lock','prior-key'):
++for cc in ('next-key','gap-lock','prior-key','graefe-modes'):
+     for policy in ('no-wait','wait-die','wound-wait'):
+         generic=run('generic',cc,policy);compact=run('compact',cc,policy)
+         for name in ('committed','checksum','rows_found','inserts','range_reads'):
+diff --git a/test/leaf_mgl_plan_test.cpp b/test/leaf_mgl_plan_test.cpp
+index ffebaa7..0180ed7 100644
+--- a/test/leaf_mgl_plan_test.cpp
++++ b/test/leaf_mgl_plan_test.cpp
+@@ -1,4 +1,8 @@
+ #include "index/btree.h"
++#include "lock/hierarchy_lock_table.h"
++#include "lock/object_lock_manager.h"
++#include "txn/policy_workload.h"
++#include "txn/record_workload.h"
+ #include "../src/txn/leaf_hierarchy.h"
+ #include <algorithm>
+ #include <iostream>
+@@ -30,6 +34,128 @@ static const detail::HierarchyRequest* find_record(const std::vector<detail::Hie
+     return it==plan.end()?nullptr:&*it;
+ }
+ 
++// The compact leaf authority names leaves by physical identity modulo a fixed
++// dense atom array. A scan holds the real leaf S; an insertion routing into the
++// same leaf must conflict before any data change.
++static void compact_leaf_conflict() {
++    BTreeLatch tree;
++    require(tree.init(4)==RCOK,"conflict tree init");
++    std::vector<std::uint64_t> values(128);
++    for(idx_key_t key=0;key<64;++key) {
++        values[key]=key;
++        require(tree.insert(key,&values[key])==RCOK,"conflict seed");
++    }
++    std::vector<LeafSpan> scratch;
++    scratch.reserve(512);
++    std::vector<detail::HierarchyRequest> scan_plan,insert_plan;
++    scan_plan.reserve(512);insert_plan.reserve(512);
++    TransactionTrace scan;
++    scan.operations={{OperationKind::RangeRead,0,64,0}};
++    require(detail::leaf_only_plan(tree,scan,scratch,scan_plan),"conflict scan plan");
++    constexpr std::size_t atoms=1u<<10;
++    HierarchyLockTable table(atoms,2,WaitPolicy::NoWait);
++    HierarchyLockTable::Client reader(table,0,256),writer(table,1,256);
++    require(reader.begin_unordered(3000000000ULL).result==TxnResult::Ok,"reader begin");
++    require(writer.begin_unordered(3000000000ULL).result==TxnResult::Ok,"writer begin");
++    for(const auto& request:scan_plan) {
++        require(request.kind==LockKind::Node,"scan plan is node-only");
++        const auto node=static_cast<std::size_t>(request.range.StartKey%atoms);
++        require(reader.acquire<WaitPolicy::NoWait>(node,request.mode).result==TxnResult::Ok,"scan leaf lock");
++    }
++    TransactionTrace insert;
++    insert.operations={{OperationKind::Insert,5,0,55}};
++    require(detail::leaf_only_plan(tree,insert,scratch,insert_plan),"conflict insert plan");
++    bool conflict=false;
++    for(const auto& request:insert_plan) {
++        if(request.kind!=LockKind::Node)continue;
++        const auto node=static_cast<std::size_t>(request.range.StartKey%atoms);
++        if(writer.acquire<WaitPolicy::NoWait>(node,request.mode).result!=TxnResult::Ok) {
++            conflict=true;break;
++        }
++    }
++    require(conflict,"scan leaf S blocks the concurrent insert");
++    writer.finish();reader.finish();
++    require(table.empty(),"leaf atoms released");
++    // The same insert succeeds once the scan commits/releases.
++    require(writer.begin_unordered(3000000000ULL).result==TxnResult::Ok,"writer restart");
++    for(const auto& request:insert_plan) {
++        if(request.kind!=LockKind::Node)continue;
++        const auto node=static_cast<std::size_t>(request.range.StartKey%atoms);
++        require(writer.acquire<WaitPolicy::NoWait>(node,request.mode).result==TxnResult::Ok,"insert after release");
++    }
++    writer.finish();
++    require(table.empty(),"all leaf atoms free");
++}
++// The compact executor must produce exactly the generic real-leaf executor's
++// serial result. Deneva duplicate inserts are treated as insertions for split
++// protection, so a scan's leaf S fences every append in that leaf.
++static void compact_leaf_equivalence() {
++    WorkloadConfig config;
++    config.kind=WorkloadKind::YcsbE;
++    config.key_count=128;config.transaction_count=64;config.operations_per_transaction=5;
++    config.range_length=8;config.threads=1;config.zipf_theta=0;config.deneva_ycsb_insert=true;
++    const auto trace=WorkloadTrace::generate(config);
++    const auto keys=detail::object_record_keys(trace);
++    for(auto policy:{WaitPolicy::NoWait,WaitPolicy::WaitDie,WaitPolicy::WoundWait}) {
++        BTreeLatch generic_tree,compact_tree;
++        require(generic_tree.init(8)==RCOK && compact_tree.init(8)==RCOK,"equivalence tree init");
++        ObjectLockManager locks;
++        require(locks.init_local(keys,2*(keys.size()+trace.transactions().size()*config.operations_per_transaction)+16,1,4096),
++                "equivalence object init");
++        PolicyRunConfig generic;
++        generic.protocol=PolicyProtocol::Hierarchy;generic.leaf_hierarchy=true;
++        generic.wait_policy=policy;generic.use_coroutines=false;
++        const auto expected=run_policy_workload(generic_tree,locks,trace,generic);
++        PolicyRunConfig compact;
++        compact.protocol=PolicyProtocol::LeafRange;compact.leaf_hierarchy=true;
++        compact.wait_policy=policy;compact.use_coroutines=false;
++        const auto actual=run_compact_leaf_workload(compact_tree,trace,compact);
++        require(!expected.failed() && !actual.failed(),"leaf executor failure");
++        require(expected.committed==actual.committed && actual.committed==trace.transactions().size(),"leaf commits");
++        require(expected.checksum==actual.checksum,"leaf checksum");
++        require(expected.rows_found==actual.rows_found && expected.range_reads==actual.range_reads,"leaf row accounting");
++        require(generic_tree.size()==compact_tree.size(),"leaf final size");
++        require(generic_tree.validate() && compact_tree.validate(),"leaf trees valid");
++    }
++    // Mixed point reads, updates and deletes: the compact executor's X-on-leaf
++    // plus the index's exclusive erase guard must match the generic leaf plan.
++    WorkloadConfig mixed_config;
++    mixed_config.kind=WorkloadKind::YcsbE;
++    mixed_config.key_count=64;mixed_config.transaction_count=3;
++    mixed_config.operations_per_transaction=8;mixed_config.range_length=16;
++    mixed_config.threads=1;mixed_config.zipf_theta=0;mixed_config.deneva_ycsb_insert=false;
++    const auto mixed_trace=WorkloadTrace::from_transactions(mixed_config,{
++        {1,{{OperationKind::RangeRead,0,32,0},{OperationKind::Insert,40,0,400},
++            {OperationKind::Read,5,0,0},{OperationKind::Update,6,0,600},
++            {OperationKind::Delete,7,0,0},{OperationKind::Read,7,0,0}}},
++        {2,{{OperationKind::RangeRead,10,50,0},{OperationKind::Delete,20,0,0},
++            {OperationKind::Insert,21,0,210},{OperationKind::Read,22,0,0}}},
++        {3,{{OperationKind::RangeRead,0,64,0},{OperationKind::Update,40,0,401},
++            {OperationKind::Delete,6,0,0},{OperationKind::Read,7,0,0}}}});
++    const auto mixed_keys=detail::object_record_keys(mixed_trace);
++    for(auto policy:{WaitPolicy::NoWait,WaitPolicy::WaitDie,WaitPolicy::WoundWait}) {
++        BTreeLatch generic_tree,compact_tree;
++        require(generic_tree.init(8)==RCOK && compact_tree.init(8)==RCOK,"mixed tree init");
++        ObjectLockManager locks;
++        require(locks.init_local(mixed_keys,2*(mixed_keys.size()+mixed_trace.transactions().size()*mixed_config.operations_per_transaction)+16,1,4096),
++                "mixed object init");
++        PolicyRunConfig generic;
++        generic.protocol=PolicyProtocol::Hierarchy;generic.leaf_hierarchy=true;
++        generic.wait_policy=policy;generic.use_coroutines=false;
++        const auto expected=run_policy_workload(generic_tree,locks,mixed_trace,generic);
++        PolicyRunConfig compact;
++        compact.protocol=PolicyProtocol::LeafRange;compact.leaf_hierarchy=true;
++        compact.wait_policy=policy;compact.use_coroutines=false;
++        const auto actual=run_compact_leaf_workload(compact_tree,mixed_trace,compact);
++        require(!expected.failed() && !actual.failed(),"mixed leaf executor failure");
++        require(expected.committed==actual.committed && actual.committed==3,"mixed leaf commits");
++        require(expected.checksum==actual.checksum,"mixed leaf checksum");
++        require(expected.rows_found==actual.rows_found && expected.range_reads==actual.range_reads,"mixed leaf accounting");
++        require(generic_tree.size()==compact_tree.size(),"mixed leaf final size");
++        require(generic_tree.validate() && compact_tree.validate(),"mixed leaf trees valid");
++    }
++}
++
+ int main() {
+     try {
+         BTreeLatch tree;
+@@ -123,6 +249,8 @@ int main() {
+         require(detail::leaf_plan(collapse,after_erase,scratch,plan),"post-collapse plan");
+         require(!detail::covers_hierarchy_plan(held,plan),"post-collapse path requires revalidation");
+         require(tree.validate() && split.validate() && collapse.validate(),"tree invariants");
++        compact_leaf_conflict();
++        compact_leaf_equivalence();
+ 
+         std::cout<<"real B+tree leaf MGL plan, modes, split and root-collapse fences: OK\n";
+         return 0;

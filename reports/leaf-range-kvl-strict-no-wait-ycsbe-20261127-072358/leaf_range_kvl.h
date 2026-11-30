@@ -1,0 +1,124 @@
+#pragma once
+
+#include "common/types.h"
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace rrl::leaf {
+
+// Leaf-granularity next-key locking derived from pgm_deneva_backup:
+// concurrency_control/rdma_range_lock.{h,cpp},
+// concurrency_control/row_rdma_range_lock.{h,cpp} and the range-scan paths in
+// benchmarks/ycsb_txn.cpp. The RDMA FAA/CAS primitives become in-page
+// std::atomic operations. There is no global lock table, no std::map/std::set
+// and no lock-manager mutex.
+//
+// Lock modes used per leaf (pgm bit layout, S=bits16..31, X=bits0..15):
+//   * scan   : brief S around the page read
+//   * insert : brief X around the physical insertion
+// Transaction duration protection is provided without a lock table:
+//   * an inserted key holds an atomic X slot in a fixed-size open-addressed
+//     table until commit, so scans never read uncommitted rows;
+//   * every scanned leaf records its version; commit revalidates all versions
+//     and aborts if a concurrent insert/split changed a leaf the scan read.
+enum class Status { Ok, NotFound, Duplicate, Conflict, Invalid };
+enum class Start { Equal, GreaterEqual, Greater };
+enum class Stop { Less, LessEqual, Equal };
+// Strict: a scan aborts on an uncommitted key and commit revalidates every
+// read leaf (the paper-style serializable variant).
+// ReadCommitted: a scan skips uncommitted keys and commit does not revalidate;
+// committed rows are never dirty-read, but concurrent inserts are not blocked.
+enum class Isolation { Strict, ReadCommitted };
+// Transaction-duration key-slot conflict handling.
+//   NoWait   : abort the requester immediately.
+//   WaitDie  : older requester waits, younger aborts.
+//   WoundWait: older requester wounds the younger holder and waits; younger waits.
+enum class WaitPolicy { NoWait, WaitDie, WoundWait };
+
+struct Entry {
+    idx_key_t key{0};
+    rid_t rid{0};
+    std::uint64_t value{0};
+    bool operator==(const Entry& other) const {
+        return key == other.key && rid == other.rid && value == other.value;
+    }
+};
+
+struct Metrics {
+    std::uint64_t leaf_s_acquires{0};
+    std::uint64_t leaf_x_acquires{0};
+    std::uint64_t leaf_conflicts{0};
+    std::uint64_t key_acquires{0};
+    std::uint64_t key_conflicts{0};
+    std::uint64_t key_waits{0};
+    std::uint64_t wounds{0};
+    std::uint64_t wound_aborts{0};
+    std::uint64_t validation_aborts{0};
+    std::uint64_t splits{0};
+    std::uint64_t physical_inserts{0};
+    std::uint64_t physical_deletes{0};
+    std::uint64_t undo_actions{0};
+    std::size_t live_leaf_locks{0};
+    std::size_t peak_leaf_locks{0};
+    std::size_t pages{0};
+};
+
+class Index {
+    struct Impl;
+public:
+    class Transaction {
+        friend class Index;
+        friend struct Impl;
+        struct State;
+        std::unique_ptr<State> state_;
+        explicit Transaction(std::unique_ptr<State>);
+    public:
+        ~Transaction();
+        Transaction(const Transaction&) = delete;
+        Transaction& operator=(const Transaction&) = delete;
+        txnid_t id() const;
+        bool active() const;
+    };
+    struct Cursor {
+        txnid_t txn{0};
+        Entry current;
+        std::uint64_t page{0}, version{0};
+        std::size_t slot{0}, rid_slot{0};
+        idx_key_t stop_key{0};
+        Stop stop{Stop::Less};
+        bool positioned{false}, done{false};
+    };
+
+    explicit Index(std::size_t order = 128, Isolation isolation = Isolation::Strict,
+                   WaitPolicy policy = WaitPolicy::NoWait,
+                   std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(100));
+    ~Index();
+    Index(const Index&) = delete;
+    Index& operator=(const Index&) = delete;
+
+    std::unique_ptr<Transaction> begin(txnid_t age = 0);
+    // Returns Conflict when optimistic revalidation fails; the transaction is
+    // already rolled back and can be retried from the beginning.
+    Status commit(Transaction&);
+    Status abort(Transaction&);
+    Status insert(Transaction&, Entry);
+    Status open(Transaction&, idx_key_t, Start, idx_key_t, Stop, Cursor&, Entry&);
+    Status next(Transaction&, Cursor&, Entry&);
+    Status scan(Transaction&, idx_key_t, idx_key_t, std::vector<Entry>&);
+
+    // Quiescent inspection/initial-load helpers; not transactional reads.
+    void load(const std::vector<Entry>&);
+    std::vector<Entry> inspect() const;
+    bool validate() const;
+    std::size_t size() const;
+    std::size_t height() const;
+    Metrics metrics() const;
+    bool wounded(const Transaction&) const;
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace rrl::leaf

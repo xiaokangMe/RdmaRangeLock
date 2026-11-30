@@ -519,3 +519,26 @@ set_tests_properties(rrl_aries_kvl_test PROPERTIES TIMEOUT 90)
 add_executable(rrl_aries_kvl_runner benchmarks/aries_kvl_runner.cpp)
 target_link_libraries(rrl_aries_kvl_runner PRIVATE rrl_aries_kvl)
 target_compile_options(rrl_aries_kvl_runner PRIVATE -Wall -Wextra -Wpedantic)
+
+# Leaf-granularity range-lock KVL implementation (pgm_deneva_backup port).
+add_library(rrl_leaf_range_kvl STATIC src/index/leaf_range_kvl.cpp)
+target_include_directories(rrl_leaf_range_kvl PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_compile_options(rrl_leaf_range_kvl PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rrl_leaf_range_kvl PUBLIC pthread)
+
+add_executable(rrl_leaf_range_kvl_test test/leaf_range_kvl_test.cpp)
+target_link_libraries(rrl_leaf_range_kvl_test PRIVATE rrl_leaf_range_kvl)
+target_compile_options(rrl_leaf_range_kvl_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME rrl_leaf_range_kvl_test COMMAND rrl_leaf_range_kvl_test)
+set_tests_properties(rrl_leaf_range_kvl_test PROPERTIES TIMEOUT 120)
+
+add_executable(rrl_leaf_range_kvl_runner benchmarks/leaf_range_kvl_runner.cpp)
+target_link_libraries(rrl_leaf_range_kvl_runner PRIVATE rrl_leaf_range_kvl)
+target_compile_options(rrl_leaf_range_kvl_runner PRIVATE -Wall -Wextra -Wpedantic)
+
+# Lomet VLDB 1993 KRL modes and Graefe TODS 2010 orthogonal key/gap modes.
+add_executable(rrl_composite_range_test test/composite_range_test.cpp)
+target_link_libraries(rrl_composite_range_test PRIVATE rrl_lock rrl_index_latch)
+target_compile_options(rrl_composite_range_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME rrl_composite_range_test COMMAND rrl_composite_range_test)
+set_tests_properties(rrl_composite_range_test PROPERTIES TIMEOUT 60)

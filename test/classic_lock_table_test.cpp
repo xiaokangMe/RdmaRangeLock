@@ -72,6 +72,52 @@ template<WaitPolicy Policy>void phantom_and_wait(PolicyProtocol protocol) {
     }
     young.finish();CHECK(waiter.get().result==TxnResult::Ok);old.finish();CHECK(table.authority().empty());
 }
+// Graefe's key/gap components are separate resources in the compact table.
+// The scan locks key 10 and the open gap (10,15); absence readers share the gap
+// while updates of the boundary keys only touch their point atoms.
+void graefe_compact_semantics() {
+    BTreeLatch tree;CHECK(tree.init(4)==RCOK);
+    std::uint64_t values[32]{};
+    for(idx_key_t key:{10,15,20}){values[key]=key;CHECK(tree.insert(key,&values[key])==RCOK);}
+    ClassicLockTable table({0,10,12,15,17,20,30},2,PolicyProtocol::GraefeModes);
+    ClassicLockTable::Client scan(table.authority(),0,64),writer(table.authority(),1,64);
+    detail::KeyObservation observation;std::vector<detail::KeyRequest> plan;
+    auto take=[&](ClassicLockTable::Client& client,const Operation& op) {
+        CHECK(detail::observe_keys(tree,op,observation));
+        detail::key_plan(op,observation,PolicyProtocol::GraefeModes,plan);
+        CHECK(!plan.empty());
+        for(const auto& request:plan) {
+            const auto r=table.acquire<WaitPolicy::NoWait>(client,request.mode,request.range,request.kind);
+            if(r.result!=TxnResult::Ok)return r.result;
+        }
+        return TxnResult::Ok;
+    };
+    CHECK(scan.begin_unordered(budget).result==TxnResult::Ok);
+    CHECK(writer.begin_unordered(budget).result==TxnResult::Ok);
+    // Scan [10,20) holds point 10 + gap (10,15) + point 15 + gap (15,20).
+    CHECK(take(scan,{OperationKind::RangeRead,10,20,0})==TxnResult::Ok);
+    // Any insertion inside the predicate conflicts on the containing gap.
+    CHECK(take(writer,{OperationKind::Insert,12,0,1})==TxnResult::Conflict);
+    CHECK(take(writer,{OperationKind::Insert,17,0,1})==TxnResult::Conflict);
+    // Existing rows are protected by their point atoms.
+    CHECK(take(writer,{OperationKind::Update,15,0,9})==TxnResult::Conflict);
+    // 20 is the open end of the scan: its point and the gap after it are free.
+    CHECK(take(writer,{OperationKind::Update,20,0,9})==TxnResult::Ok);
+    writer.finish();
+    // A missing-key reader shares the gap; boundary updates stay independent.
+    CHECK(writer.begin_unordered(budget).result==TxnResult::Ok);
+    CHECK(take(writer,{OperationKind::Read,17,0,0})==TxnResult::Ok);
+    CHECK(take(writer,{OperationKind::Update,10,0,9})==TxnResult::Conflict);
+    writer.finish();
+    scan.finish();
+    CHECK(table.authority().empty());
+    // After the scan releases, the insertion takes the gap X.
+    CHECK(writer.begin_unordered(budget).result==TxnResult::Ok);
+    CHECK(take(writer,{OperationKind::Insert,17,0,17})==TxnResult::Ok);
+    CHECK(tree.insert(17,&values[17])==RCOK);
+    writer.finish();
+    CHECK(table.authority().empty()&&tree.validate());
+}
 void executor_equivalence() {
     WorkloadConfig config;config.key_count=32;config.transaction_count=1;config.threads=1;config.range_length=32;
     const std::vector<Operation> ops={{OperationKind::RangeRead,0,32,0},
@@ -80,7 +126,7 @@ void executor_equivalence() {
         {OperationKind::Insert,10,0,100},{OperationKind::Read,15,0,0},
         {OperationKind::Insert,UINT64_MAX,0,9},{OperationKind::Read,UINT64_MAX,0,0}};
     const auto trace=WorkloadTrace::from_transactions(config,{{1,ops}});
-    for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey})
+    for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey,PolicyProtocol::GraefeModes})
         for(auto policy:{WaitPolicy::NoWait,WaitPolicy::WaitDie,WaitPolicy::WoundWait}) {
             BTreeLatch a,b;a.init(4);b.init(4);LockManager generic;
             PolicyRunConfig cfg;cfg.protocol=protocol;cfg.wait_policy=policy;cfg.use_coroutines=false;
@@ -137,7 +183,7 @@ void nested_scan_equivalence() {
             {OperationKind::Insert,5,0,500},{OperationKind::RangeRead,0,32,0}}},
         {2,{{OperationKind::RangeRead,18,25,0},{OperationKind::RangeRead,19,24,0},
             {OperationKind::Delete,20,0,0},{OperationKind::RangeRead,19,24,0}}}});
-    for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey})
+    for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey,PolicyProtocol::GraefeModes})
         for(auto policy:{WaitPolicy::NoWait,WaitPolicy::WaitDie,WaitPolicy::WoundWait}) {
             BTreeLatch a,b;a.init(4);b.init(4);LockManager locks;
             PolicyRunConfig cfg;cfg.protocol=protocol;cfg.wait_policy=policy;cfg.use_coroutines=false;
@@ -186,6 +232,7 @@ void validation_and_membership() {
 int main() {try {
     differential();
     validation_and_membership();
+    graefe_compact_semantics();
     for(auto protocol:{PolicyProtocol::NextKey,PolicyProtocol::Gap,PolicyProtocol::PriorKey}) {
         phantom_and_wait<WaitPolicy::WaitDie>(protocol);phantom_and_wait<WaitPolicy::WoundWait>(protocol);
     }

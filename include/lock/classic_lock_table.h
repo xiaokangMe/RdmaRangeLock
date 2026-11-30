@@ -12,7 +12,8 @@ public:
     ClassicLockTable(std::vector<idx_key_t> keys,std::size_t contexts,PolicyProtocol protocol)
         : keys_(normalize(std::move(keys))), protocol_(protocol),
           authority_(resource_count(keys_.size(),protocol),{},contexts) {
-        if(protocol!=PolicyProtocol::NextKey && protocol!=PolicyProtocol::PriorKey && protocol!=PolicyProtocol::Gap)
+        if(protocol!=PolicyProtocol::NextKey && protocol!=PolicyProtocol::PriorKey &&
+           protocol!=PolicyProtocol::Gap && protocol!=PolicyProtocol::GraefeModes)
             throw std::invalid_argument("invalid classic lock protocol");
         while(dense_<keys_.size() && keys_[dense_]==dense_)++dense_;
         // Dense coordinates are implicit. Retain only the sparse suffix,
@@ -26,12 +27,48 @@ public:
     template<WaitPolicy Policy>
     PolicyReply acquire(Client& client,LockMode mode,const KeyRangeEnt& range,LockKind kind) {
         PolicyReply reply{TxnResult::Ok,client.id(),0};
-        if(!range.valid() || (mode!=LockMode::S && mode!=LockMode::X))return {};
+        if(!range.valid())return {};
+        if(protocol_!=PolicyProtocol::GraefeModes && mode!=LockMode::S && mode!=LockMode::X)return {};
         auto take=[&](std::size_t resource) {
             const auto r=client.acquire<Policy>(*authority_.locate(resource),mode);
             reply.result=r.result;reply.wait_ns+=r.wait_ns;
             return r.result==TxnResult::Ok;
         };
+        if(protocol_==PolicyProtocol::GraefeModes) {
+            // Graefe TODS 2010 §5.1: the key and gap components are independent
+            // resources named by the fixed coordinate directory. A point atom
+            // carries the key component; the gap after a coordinate carries the
+            // gap component. Future inserts split neither name.
+            if(kind!=LockKind::GraefeKeyRange || !valid_graefe_mode(mode))return {};
+            const auto key_part=graefe_key_component(mode),gap_part=graefe_gap_component(mode);
+            if(range.has_start && !registered(range.StartKey,lower(range.StartKey)))return {};
+            if(range.has_end && !registered(range.EndKey,lower(range.EndKey)))return {};
+            if(key_part!=LockComponent::None) {
+                const auto atom_mode=key_part==LockComponent::Shared?LockMode::S:LockMode::X;
+                auto first=range.has_start ? (range.start_bound==Bound::Closed ?
+                    lower(range.StartKey):lower(range.StartKey)+1) : 0;
+                auto last=range.has_end ? (range.end_bound==Bound::Open ?
+                    lower(range.EndKey):lower(range.EndKey)+1) : key_count();
+                if(first>last)return {};
+                for(auto rank=first;rank<last;++rank) {
+                    const auto r=client.acquire<Policy>(*authority_.locate(2*rank+1),atom_mode);
+                    reply.result=r.result;reply.wait_ns+=r.wait_ns;
+                    if(r.result!=TxnResult::Ok)return reply;
+                }
+            }
+            if(gap_part!=LockComponent::None) {
+                const auto atom_mode=gap_part==LockComponent::Shared?LockMode::S:LockMode::X;
+                const auto first=range.has_start?lower(range.StartKey):0;
+                const auto last=range.has_end?lower(range.EndKey):key_count();
+                if(first>last)return {};
+                for(auto rank=first;rank<last;++rank) {
+                    const auto r=client.acquire<Policy>(*authority_.locate(2*rank+2),atom_mode);
+                    reply.result=r.result;reply.wait_ns+=r.wait_ns;
+                    if(r.result!=TxnResult::Ok)return reply;
+                }
+            }
+            return reply;
+        }
         if(protocol_==PolicyProtocol::Gap) {
             // Record and insert-intent conflict on actual key ownership.
             // Gap guards only conflict with insert-intent, never with records.

@@ -1,0 +1,2 @@
+theta,tps,commits,attempts,conflicts,wound_aborts,exhausted,unfinished,late_commits,committed_scans,committed_inserts,committed_scan_rows,drain_s,leaf_conflicts,leaf_s_acquires,leaf_x_acquires,key_conflicts,key_waits,wounds,validation_aborts,splits,final_size,load_s,valid
+0,51858,518580,518581,0,0,0,1,0,4923823,261977,187336513,0.000125459,0,7869989,261977,0,0,0,0,4908,2640570,1.019038466,True

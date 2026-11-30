@@ -74,7 +74,8 @@ PolicyReply TransactionCoordinator::begin(std::uint64_t session, WaitPolicy poli
 }
 PolicyReply TransactionCoordinator::acquire(std::uint64_t session, txnid_t id, LockMode mode,
                                            const KeyRangeEnt& range, LockKind kind) {
-    if (!range.valid() || range.empty() || !valid_lock_mode(mode) || kind > LockKind::GriffinUpdate || !valid_precision_request(mode,kind,range)) return {};
+    if (!range.valid() || range.empty() || !valid_lock_mode_for_kind(mode,kind) ||
+        kind > LockKind::GraefeKeyRange || !valid_precision_request(mode,kind,range)) return {};
     std::unique_lock<std::mutex> guard(impl_->mutex);
     auto* txn = impl_->owned(session,id);
     const auto initial = impl_->status(txn);
@@ -87,7 +88,7 @@ PolicyReply TransactionCoordinator::acquire(std::uint64_t session, txnid_t id, L
             r.has_start==range.has_start && r.has_end==range.has_end &&
             r.start_bound==range.start_bound && r.end_bound==range.end_bound;
     };
-    for (const auto& a:txn->locks) if (same(a)) request.mode=lock_mode_join(request.mode,a.mode);
+    for (const auto& a:txn->locks) if (same(a)) request.mode=lock_mode_join_for_kind(request.mode,a.mode,kind);
     const auto start=Clock::now();
     bool waited=false;
     for (;;) {

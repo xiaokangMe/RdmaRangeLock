@@ -5,7 +5,7 @@ namespace rrl::detail {
 // Graefe2010 section 5.1: neighboring physical keys define next/prior units.
 // Stable numeric predicates retain their original coverage through SMOs;
 // no successor-key lock-name migration can silently shrink a held lock.
-struct KeyRequest {LockMode mode;KeyRangeEnt range;LockKind kind;};
+struct KeyRequest {LockMode mode;KeyRangeEnt range;LockKind kind;bool instant{false};};
 struct KeyObservation {
     IndexKeyNeighbors lower,upper;
     std::vector<idx_key_t> keys;
@@ -46,14 +46,39 @@ inline bool observe_keys(BTreeIndex& tree,const Operation& op,KeyObservation& ou
     if(last_inside && out.keys.back()!=out.upper.predecessor)return false;
     return true;
 }
+inline KeyRangeEnt explicit_range(bool has_start,idx_key_t start,Bound lb,
+                                  bool has_end,idx_key_t end,Bound rb) {
+    KeyRangeEnt range;range.has_start=has_start;range.StartKey=start;range.start_bound=lb;
+    range.has_end=has_end;range.EndKey=end;range.end_bound=rb;return range;
+}
+// Lomet VLDB 1993: the KRL (k_{i-1}, k_i] is named by its upper key.
+inline KeyRangeEnt lomet_krl(bool has_predecessor,idx_key_t predecessor,idx_key_t upper) {
+    return explicit_range(has_predecessor,predecessor,Bound::Open,true,upper,Bound::Closed);
+}
+inline KeyRangeEnt lomet_tail(bool has_predecessor,idx_key_t predecessor) {
+    return explicit_range(has_predecessor,predecessor,Bound::Open,false,0,Bound::Open);
+}
+// Graefe TODS 2010: the locked unit is the prior key k, the open gap
+// (k, next(k)), or both.
+inline KeyRangeEnt graefe_gap(bool has_predecessor,idx_key_t predecessor,
+                              bool has_successor,idx_key_t successor) {
+    if(has_predecessor && has_successor)return KeyRangeEnt::open(predecessor,successor);
+    if(!has_predecessor && has_successor)return KeyRangeEnt::to_right(successor,Bound::Open);
+    if(has_predecessor)return KeyRangeEnt::from_left(predecessor,Bound::Open);
+    return KeyRangeEnt::unbounded();
+}
+inline KeyRangeEnt graefe_unit(idx_key_t key,bool has_next,idx_key_t next) {
+    return has_next?KeyRangeEnt::half_open(key,next):KeyRangeEnt::from_left(key,Bound::Closed);
+}
+
 inline void key_plan(const Operation& op,const KeyObservation& s,PolicyProtocol protocol,
                      std::vector<KeyRequest>& plan) {
     plan.clear();const bool scan=op.kind==OperationKind::RangeRead;
     if(scan && op.key>=op.end_key)return;
     const bool read=op.kind==OperationKind::Read || scan;
     const auto kind=protocol==PolicyProtocol::PriorKey?LockKind::PriorKey:LockKind::NextKey;
-    auto add=[&](LockMode mode,KeyRangeEnt range,LockKind k) {
-        if(range.valid() && !range.empty())plan.push_back({mode,range,k});
+    auto add=[&](LockMode mode,KeyRangeEnt range,LockKind k,bool instant=false) {
+        if(range.valid() && !range.empty())plan.push_back({mode,range,k,instant});
     };
     const auto query=scan?KeyRangeEnt::half_open(op.key,op.end_key):KeyRangeEnt::point(op.key);
     auto interval=[&](bool has_left,idx_key_t left,bool has_right,idx_key_t right,Bound lb,Bound rb) {
@@ -61,6 +86,126 @@ inline void key_plan(const Operation& op,const KeyObservation& s,PolicyProtocol 
         range.has_end=has_right;range.EndKey=right;range.end_bound=rb;return range;
     };
     const auto& n=s.lower;
+    if(protocol==PolicyProtocol::LometKrl) {
+        // Lomet VLDB 1993 Table 8: next-key KRL (k_{i-1}, k_i] named by k_i.
+        // RangeMode and KeyMode are independent components of one lock.
+        if(!scan) {
+            if(op.kind==OperationKind::Read) {
+                if(n.present)
+                    add(LockMode::LometIS_S,lomet_krl(n.has_predecessor,n.predecessor,op.key),LockKind::LometKeyRange);
+                else if(n.has_successor)
+                    add(LockMode::LometS_N,lomet_krl(n.has_predecessor,n.predecessor,n.successor),LockKind::LometKeyRange);
+                else
+                    add(LockMode::LometS_N,lomet_tail(n.has_predecessor,n.predecessor),LockKind::LometKeyRange);
+            } else if(op.kind==OperationKind::Update) {
+                // A missing key is protected like an insertion position.
+                add(n.present?LockMode::LometIU_X:LockMode::LometIIn_X,
+                    lomet_krl(n.has_predecessor,n.predecessor,op.key),LockKind::LometKeyRange);
+            } else if(op.kind==OperationKind::Insert) {
+                // Instant insert-intention over the old KRL (Table 8 Next Key).
+                if(n.has_successor)
+                    add(LockMode::LometIIn_N,lomet_krl(n.has_predecessor,n.predecessor,n.successor),
+                        LockKind::LometKeyRange,true);
+                else
+                    add(LockMode::LometIIn_N,lomet_tail(n.has_predecessor,n.predecessor),
+                        LockKind::LometKeyRange,true);
+                add(LockMode::LometIIn_X,lomet_krl(n.has_predecessor,n.predecessor,op.key),
+                    LockKind::LometKeyRange);
+            } else {
+                if(n.present) {
+                    add(LockMode::LometX_X,lomet_krl(n.has_predecessor,n.predecessor,op.key),
+                        LockKind::LometKeyRange,true);
+                    if(n.has_successor)
+                        add(LockMode::LometID_N,lomet_krl(n.has_predecessor,n.predecessor,n.successor),
+                            LockKind::LometKeyRange);
+                    else
+                        add(LockMode::LometID_N,lomet_tail(n.has_predecessor,n.predecessor),
+                            LockKind::LometKeyRange);
+                } else {
+                    add(LockMode::LometIIn_X,lomet_krl(n.has_predecessor,n.predecessor,op.key),
+                        LockKind::LometKeyRange);
+                }
+            }
+            return;
+        }
+        // Every KRL intersecting [lo, hi) is shared, including the boundary
+        // KRL named by the first key >= hi (Lomet's known boundary over-lock).
+        bool any=false;idx_key_t last_upper=0;
+        auto add_krl=[&](idx_key_t upper,bool has_predecessor,idx_key_t predecessor) {
+            if(any && upper==last_upper)return;
+            any=true;last_upper=upper;
+            add(LockMode::LometS_N,lomet_krl(has_predecessor,predecessor,upper),LockKind::LometKeyRange);
+        };
+        if(n.present) add_krl(op.key,n.has_predecessor,n.predecessor);
+        else if(n.has_successor) add_krl(n.successor,n.has_predecessor,n.predecessor);
+        for(std::size_t i=0;i<s.keys.size();++i) {
+            const bool has_predecessor=i?true:n.has_predecessor;
+            const idx_key_t predecessor=i?s.keys[i-1]:n.predecessor;
+            add_krl(s.keys[i],has_predecessor,predecessor);
+        }
+        const auto& u=s.upper;
+        if(u.present) add_krl(op.end_key,u.has_predecessor,u.predecessor);
+        else if(u.has_successor) add_krl(u.successor,u.has_predecessor,u.predecessor);
+        else {
+            bool has_predecessor=false;idx_key_t predecessor=0;
+            if(!s.keys.empty()){has_predecessor=true;predecessor=s.keys.back();}
+            else if(n.has_predecessor){has_predecessor=true;predecessor=n.predecessor;}
+            add(LockMode::LometS_N,lomet_tail(has_predecessor,predecessor),LockKind::LometKeyRange);
+        }
+        return;
+    }
+    if(protocol==PolicyProtocol::GraefeModes) {
+        // Graefe TODS 2010 Figure 8: orthogonal (KeyMode, GapMode) on the
+        // prior key and the open gap (k, next(k)). A gap-only mode protects
+        // absence without locking an existing key.
+        if(!scan) {
+            if(op.kind==OperationKind::Read) {
+                if(n.present) add(LockMode::GraefeSN,KeyRangeEnt::point(op.key),LockKind::GraefeKeyRange);
+                else add(LockMode::GraefeNS,graefe_gap(n.has_predecessor,n.predecessor,
+                    n.has_successor,n.successor),LockKind::GraefeKeyRange);
+            } else if(op.kind==OperationKind::Update) {
+                if(n.present) add(LockMode::GraefeXN,KeyRangeEnt::point(op.key),LockKind::GraefeKeyRange);
+                else add(LockMode::GraefeNX,graefe_gap(n.has_predecessor,n.predecessor,
+                    n.has_successor,n.successor),LockKind::GraefeKeyRange);
+            } else if(op.kind==OperationKind::Insert) {
+                // The index applies inserts at commit and hides uncommitted
+                // keys, so this implementation retains the gap-X position
+                // until commit; Graefe's ghost-key design would need only the
+                // new key's XN lock here.
+                add(LockMode::GraefeNX,graefe_gap(n.has_predecessor,n.predecessor,
+                    n.has_successor,n.successor),LockKind::GraefeKeyRange);
+                add(LockMode::GraefeXN,KeyRangeEnt::point(op.key),LockKind::GraefeKeyRange);
+            } else {
+                if(n.present) {
+                    add(LockMode::GraefeX,graefe_unit(op.key,n.has_successor,n.successor),
+                        LockKind::GraefeKeyRange);
+                    add(LockMode::GraefeNX,graefe_gap(n.has_predecessor,n.predecessor,true,op.key),
+                        LockKind::GraefeKeyRange);
+                } else {
+                    add(LockMode::GraefeNX,graefe_gap(n.has_predecessor,n.predecessor,
+                        n.has_successor,n.successor),LockKind::GraefeKeyRange);
+                }
+            }
+            return;
+        }
+        if(s.keys.empty()) {
+            add(LockMode::GraefeNS,graefe_gap(n.has_predecessor,n.predecessor,
+                n.has_successor,n.successor),LockKind::GraefeKeyRange);
+            return;
+        }
+        if(!n.present)
+            add(LockMode::GraefeNS,graefe_gap(n.has_predecessor,n.predecessor,
+                n.has_successor,n.successor),LockKind::GraefeKeyRange);
+        const auto& u=s.upper;
+        for(std::size_t i=0;i<s.keys.size();++i) {
+            bool has_next=false;idx_key_t next=0;
+            if(i+1<s.keys.size()){has_next=true;next=s.keys[i+1];}
+            else if(u.present){has_next=true;next=op.end_key;}
+            else if(u.has_successor){has_next=true;next=u.successor;}
+            add(LockMode::GraefeS,graefe_unit(s.keys[i],has_next,next),LockKind::GraefeKeyRange);
+        }
+        return;
+    }
     if(!scan) {
         if(protocol==PolicyProtocol::Gap) {
             const auto gap=interval(n.has_predecessor,n.predecessor,n.has_successor,n.successor,Bound::Open,Bound::Open);

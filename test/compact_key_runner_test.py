@@ -21,7 +21,7 @@ def run(backend,cc,policy='no-wait',threads=1,extra=(),ok=True):
     assert int(row['transactions'])==int(row['committed'])+int(row['aborted'])
     assert int(row['transactions'])==int(row['logical_started'])+int(row['retries'])
     return row
-for cc in ('next-key','gap-lock','prior-key'):
+for cc in ('next-key','gap-lock','prior-key','graefe-modes'):
     for policy in ('no-wait','wait-die','wound-wait'):
         generic=run('generic',cc,policy);compact=run('compact',cc,policy)
         for name in ('committed','checksum','rows_found','inserts','range_reads'):

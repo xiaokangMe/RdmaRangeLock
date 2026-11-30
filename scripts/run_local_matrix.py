@@ -20,6 +20,8 @@ LOCAL_PROTOCOLS = (
     "gap-lock",
     "next-key",
     "prior-key",
+    "lomet-krl",
+    "graefe-modes",
     "hierarchical",
     "exact-range",
 )
@@ -149,14 +151,16 @@ def main() -> int:
     parser.add_argument("--default-bucket", type=int, default=defaults["default_bucket"])
     parser.add_argument("--request-distribution", choices=("auto", "uniform", "zipfian", "hotspot"), default=defaults["request_distribution"])
     parser.add_argument("--ycsb-unique-keys", type=int, choices=(0, 1), default=defaults["ycsb_unique_keys"])
+    parser.add_argument("--key-lock-table", choices=("auto", "generic", "compact"), default="auto",
+                        help="physical key-range lock table; generic keeps next-key/Lomet/Graefe comparable")
     parser.add_argument("--dry-run", action="store_true", help="print case count and commands without starting the runner")
     parser.add_argument("--resume", type=Path, default=None,
                         help="resume an existing CSV; every recorded matrix_case is skipped")
     parser.add_argument("--stop-on-error", action="store_true",
                         help="stop at the first failed case instead of recording it and continuing")
     args = parser.parse_args()
-    if args.threads != 32:
-        raise SystemExit("this matrix is fixed to 32 OS threads")
+    if args.threads < 1:
+        raise SystemExit("threads must be positive")
     if args.duration < 10 or args.warmup < 0:
         raise SystemExit("duration must be >=10 seconds and warmup nonnegative")
     if any(value < 1 for value in (*args.ranges, *args.buckets, args.default_bucket)):
@@ -176,7 +180,7 @@ def main() -> int:
         output = args.output or root / "experiments" / "results" / f"local-ycsb-{stamp}.csv"
         log_dir = args.log_dir or root / "experiments" / "logs" / f"local-ycsb-{stamp}"
     plan = list(cases(args))
-    print(f"cases={len(plan)} threads=32 execution_mode=threads coroutines=1")
+    print(f"cases={len(plan)} threads={args.threads} execution_mode=threads coroutines=1")
     print(f"zipf_values={args.zipf_values} hotspot_data={args.hotspot_data_fractions} hotspot_ops={args.hotspot_opn_fractions}")
     if args.dry_run:
         return 0
@@ -200,6 +204,7 @@ def main() -> int:
         "workloads": args.workloads,
         "protocols": args.protocols,
         "wait_policies": args.wait_policies,
+        "key_lock_table": args.key_lock_table,
         "ranges": args.ranges,
         "buckets": args.buckets,
         "request_distribution": args.request_distribution,
@@ -236,7 +241,7 @@ def main() -> int:
             str(binary), "--index", "v2", "--cc", case["cc"], "--workload", case["workload"],
             "--keys", str(args.keys), "--txns", str(args.txns), "--ops", str(args.ops),
             "--ycsb-unique-keys", str(args.ycsb_unique_keys), "--range", str(case["range"]),
-            "--threads", "32", "--seed", str(args.seed), "--zipf", str(case["zipf"]),
+            "--threads", str(args.threads), "--seed", str(args.seed), "--zipf", str(case["zipf"]),
             "--request-distribution", args.request_distribution,
             "--hotspot-data-fraction", str(case["hotspot_data_fraction"]),
             "--hotspot-opn-fraction", str(case["hotspot_opn_fraction"]),
@@ -247,6 +252,8 @@ def main() -> int:
         if case["cc"] != "none":
             command += ["--wait-policy", case["wait_policy"], "--max-attempts", str(args.max_attempts),
                         "--wait-timeout-ms", str(args.wait_timeout_ms), "--lock-budget", str(args.lock_budget)]
+        if case["cc"] in ("next-key", "gap-lock", "prior-key", "lomet-krl", "graefe-modes"):
+            command += ["--key-lock-table", args.key_lock_table]
         label = f"{number:04d}-{case['workload']}-{case['cc']}-{case['profile']}-b{case['bucket']}-{case['wait_policy']}"
         try:
             completed = subprocess.run(command, cwd=root, text=True, capture_output=True, check=True)

@@ -1,0 +1,81 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 225070c..c65b9ac 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -519,3 +519,19 @@ set_tests_properties(rrl_aries_kvl_test PROPERTIES TIMEOUT 90)
+ add_executable(rrl_aries_kvl_runner benchmarks/aries_kvl_runner.cpp)
+ target_link_libraries(rrl_aries_kvl_runner PRIVATE rrl_aries_kvl)
+ target_compile_options(rrl_aries_kvl_runner PRIVATE -Wall -Wextra -Wpedantic)
++
++# Leaf-granularity range-lock KVL implementation (pgm_deneva_backup port).
++add_library(rrl_leaf_range_kvl STATIC src/index/leaf_range_kvl.cpp)
++target_include_directories(rrl_leaf_range_kvl PUBLIC ${CMAKE_SOURCE_DIR}/include)
++target_compile_options(rrl_leaf_range_kvl PRIVATE -Wall -Wextra -Wpedantic)
++target_link_libraries(rrl_leaf_range_kvl PUBLIC pthread)
++
++add_executable(rrl_leaf_range_kvl_test test/leaf_range_kvl_test.cpp)
++target_link_libraries(rrl_leaf_range_kvl_test PRIVATE rrl_leaf_range_kvl)
++target_compile_options(rrl_leaf_range_kvl_test PRIVATE -Wall -Wextra -Wpedantic)
++add_test(NAME rrl_leaf_range_kvl_test COMMAND rrl_leaf_range_kvl_test)
++set_tests_properties(rrl_leaf_range_kvl_test PROPERTIES TIMEOUT 120)
++
++add_executable(rrl_leaf_range_kvl_runner benchmarks/leaf_range_kvl_runner.cpp)
++target_link_libraries(rrl_leaf_range_kvl_runner PRIVATE rrl_leaf_range_kvl)
++target_compile_options(rrl_leaf_range_kvl_runner PRIVATE -Wall -Wextra -Wpedantic)
+diff --git a/scripts/run_shared_matrices.py b/scripts/run_shared_matrices.py
+index 25079f7..6c9226d 100644
+--- a/scripts/run_shared_matrices.py
++++ b/scripts/run_shared_matrices.py
+@@ -548,6 +548,34 @@ def main():
+                     execution_stack_bytes=config["coroutine_stack_bytes"], ycsb_unique_keys=config["ycsb_unique_keys"],
+                     campaign_config_sha256=config_fingerprint(config),
+                     run=run+1, seed=cfg["seed"], range=length, bucket=bucket, zipf=config["zipf"], **row)
++    def unfinished_row(mode, point, exc):
++        """Placeholder for a protocol that cannot run at this geometry.
++
++        The case is still recorded so the matrix stays rectangular and the
++        missing point is visible instead of silently absent.
++        """
++        workload,length,cc,bucket,threads,run,policy = point
++        return dict(source_commit=commit, result_kind=kind,
++                    transport="rdma-cross-host-shared" if mode=="cross-host" else "local-no-rdma",
++                    workload=workload, index="rdma" if mode=="cross-host" else "v2",
++                    cc=cc, range=length, bucket=bucket, threads=threads,
++                    run=run+1, seed=config["seeds"][run], zipf=config["zipf"],
++                    wait_policy=policy, progress_status="unfinished",
++                    failure_reason=(type(exc).__name__+": "+str(exc)).replace("\n"," ")[:400])
++    def run_case(mode, point, label, duration=None):
++        try:
++            return execute(mode, point, label, duration), None
++        except (KeyboardInterrupt, SystemExit):
++            raise
++        except BaseException as exc:
++            row = unfinished_row(mode, point, exc)
++            state.setdefault("unfinished_cases", []).append(
++                dict(cc=point[2], zipf=config["zipf"], threads=point[4],
++                     range=point[1], bucket=point[3], policy=point[6],
++                     reason=row["failure_reason"]))
++            state["unfinished_count"] = len(state["unfinished_cases"])
++            print("unfinished " + point[2] + " zipf=" + str(config["zipf"]) + ": " + row["failure_reason"][:160], flush=True)
++            return row, exc
+     try:
+         if not args.smoke:
+             publish("correctness")
+@@ -581,7 +609,7 @@ def main():
+                         preflight.append((scan_workload,max(config["ranges"]),cc,bucket,max(config["threads"]),run,policy))
+             state["preflight_expected"]=len(preflight)
+             for i,point in enumerate(preflight):
+-                row=execute("cross-host",point,"preflight-"+str(i),duration=args.validation_seconds if args.smoke else 10)
++                row,exc=run_case("cross-host",point,"preflight-"+str(i),duration=args.validation_seconds if args.smoke else 10)
+                 state.setdefault("preflight_rows",[]).append(row)
+                 state["preflight_completed"] += 1;publish("capacity-preflight")
+         if args.preflight_only:
+@@ -620,7 +648,7 @@ def main():
+                     state["local_completed" if mode=="local" else "cross_host_completed"] += 1
+                     publish(mode);continue
+                 state["current_case"]=dict(mode=mode,index=index,point=point);publish(mode)
+-                rows.append(execute(mode,point,label))
++                rows.append(run_case(mode,point,label)[0])
+                 if rows[-1]["progress_status"]=="no-commits":state["no_progress_cases"]+=1
+                 write_matrix_rows(rows,outpath,logs/"matrix.tmp")
+                 state["local_completed" if mode=="local" else "cross_host_completed"] += 1

@@ -38,6 +38,10 @@ struct Worker {
 static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& physical,const WorkloadTrace& trace,const PolicyRunConfig& cfg,std::size_t worker_threads) {
     if((cfg.protocol==PolicyProtocol::None && cfg.wait_policy!=WaitPolicy::NoWait) ||
        !worker_threads || !cfg.max_attempts || !cfg.wait_timeout_ms || cfg.wait_timeout_ms>600000)throw std::invalid_argument("invalid retry/wait bound");
+    // Lomet's instant checks are granted and released at the physical table;
+    // the TCP compatibility coordinator would keep stale wait-graph entries.
+    if(cfg.protocol==PolicyProtocol::LometKrl && (!cfg.coordinator_host.empty() || cfg.txn_state_port))
+        throw std::invalid_argument("Lomet instant locks require the local in-process coordinator");
     if(dynamic_cast<BTreeGriffin*>(&index) && cfg.protocol!=PolicyProtocol::Griffin)
         throw std::invalid_argument("Griffin hybrid index requires Griffin phantom and record protocol");
     const bool conversions=cfg.hierarchy_escalation_threshold || cfg.hierarchy_deescalate_after;
@@ -106,7 +110,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
     std::vector<std::vector<IndexMutation>> writes(count);
     std::vector<std::vector<KeyValue>> scans(count),rechecks(count);
     std::vector<std::vector<KeyRangeEnt>> record_requests(count);
-    const bool classic=cfg.protocol==PolicyProtocol::Gap || cfg.protocol==PolicyProtocol::NextKey || cfg.protocol==PolicyProtocol::PriorKey;
+    const bool classic=cfg.protocol==PolicyProtocol::Gap || cfg.protocol==PolicyProtocol::NextKey ||
+        cfg.protocol==PolicyProtocol::PriorKey || cfg.protocol==PolicyProtocol::LometKrl ||
+        cfg.protocol==PolicyProtocol::GraefeModes;
     std::vector<detail::KeyObservation> key_before(count),key_after(count);
     std::vector<std::vector<detail::KeyRequest>> key_plans(count);
     const auto scan_capacity=trace.config().range_length;
@@ -262,9 +268,19 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 auto acquire_key_plan=[&]() {
                     auto& plan=key_plans[worker];auto& ranges=record_requests[worker];
                     for(std::size_t first=0;first<plan.size();) {
+                        if(plan[first].instant) {
+                            // Lomet insert/delete checks: grant, observe, release.
+                            const auto request=plan[first];
+                            if(!acquire(request.mode,request.range,request.kind))return false;
+                            if(physical.unlock(id,request.range,request.kind)!=RCOK) {
+                                outcome=TxnResult::Error;return false;
+                            }
+                            ++first;continue;
+                        }
                         const auto mode=plan[first].mode;const auto kind=plan[first].kind;
                         ranges.clear();std::size_t last=first;
-                        while(last<plan.size() && plan[last].mode==mode && plan[last].kind==kind)
+                        while(last<plan.size() && !plan[last].instant &&
+                              plan[last].mode==mode && plan[last].kind==kind)
                             ranges.push_back(plan[last++].range);
                         if(!acquire_batch(mode,ranges,kind))return false;
                         first=last;

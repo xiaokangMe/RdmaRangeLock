@@ -37,6 +37,20 @@ row=run('compact',threads=2,extra=('--duration','1'));assert int(row['elapsed_ns
 run('compact',extra=('--lock-budget','1'))
 run('compact',threads=65,ok=False)
 assert run('auto',threads=65,extra=('--keys','65536','--max-attempts','1'))['hierarchy_lock_table']=='generic'
+# Real-leaf strict 2PL: per-attempt plans, four-mode leaf table plus per-key
+# record atoms. The generic object executor must produce the same serial result.
+for policy in ('no-wait','wait-die','wound-wait'):
+    leaf=('--hierarchy-layout','leaf','--ycsb-insert-behavior','legacy-upsert')
+    baseline=run('generic',policy,extra=leaf)
+    actual=run('compact',policy,extra=leaf)
+    assert actual['hierarchy_lock_table']=='compact-leaf'
+    assert actual['hierarchy_layout']=='leaf'
+    for field in ('committed','checksum','rows_found','range_reads','inserts'):
+        assert actual[field]==baseline[field],(policy,field,actual[field],baseline[field])
+run('compact',policy='wait-die',threads=4,extra=('--hierarchy-layout','leaf','--ycsb-insert-behavior','legacy-upsert'))
+run('compact',policy='wait-die',threads=2,extra=('--hierarchy-layout','leaf','--ycsb-insert-behavior','legacy-upsert','--execution-mode','coroutines','--coroutines','2'))
+run('compact',policy='wait-die',extra=('--hierarchy-layout','leaf','--ycsb-insert-behavior','deneva'))
+run('compact',ok=False,extra=('--hierarchy-layout','leaf','--hierarchy-lock-table','generic','--ycsb-insert-behavior','deneva'))
 for extra in (('--cc','record-2pl'),('--hierarchy-escalation-threshold','2'),('--hierarchy-deescalate-after','2')):
     run('compact',extra=extra,ok=False)
 with tempfile.TemporaryDirectory() as d:

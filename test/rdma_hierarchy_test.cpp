@@ -1,5 +1,5 @@
 #include "hierarchy_contract.h"
-#include "lock/remote_lock_manager.h"
+#include "concurrency_control/lock_manager/remote_lock_manager.h"
 #include <condition_variable>
 #include <thread>
 class Barrier {

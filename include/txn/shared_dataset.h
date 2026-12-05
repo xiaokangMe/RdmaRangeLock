@@ -1,5 +1,5 @@
 #pragma once
-#include "index/rdma_btree.h"
+#include "storage/index/rdma_btree.h"
 #include "txn/workload.h"
 
 namespace rrl {

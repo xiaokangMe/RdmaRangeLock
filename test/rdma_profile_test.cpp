@@ -1,4 +1,4 @@
-#include "lock/remote_lock_manager.h"
+#include "concurrency_control/lock_manager/remote_lock_manager.h"
 #include <cstdlib>
 #include <iostream>
 using namespace rrl;

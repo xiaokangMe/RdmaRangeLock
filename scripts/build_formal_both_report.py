@@ -162,7 +162,7 @@ PROBLEMS = [
      "后续事务撞上残留锁被判冲突。hierarchical：根意向锁是 unbounded 区间，"
      "shard_ids 直接返回全部 16 片，每次根锁都要抢满所有门。同一病灶，两种表现。"),
     ("P3", "本地：unlock_all 一次拿满 16 片锁",
-     "src/lock/lock_manager.cpp:111，all_shards() 后逐个 unique_lock；而 lock() 只取 1~3 片",
+     "src/concurrency_control/lock_manager/lock_manager.cpp:111，all_shards() 后逐个 unique_lock；而 lock() 只取 1~3 片",
      "事务只有 10 个操作，结尾这个全局屏障占比极高。record-2pl 从 55,456 掉到 1,330（42×），"
      "但 t32 中止率只有 29% —— 大部分衰减来自这把锁，不是冲突。"),
     ("P4", "本地：无界区间把所有锁变成全局锁",

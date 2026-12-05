@@ -1,8 +1,8 @@
-#include "lock/native_policy.h"
-#include "lock/remote_lock_manager.h"
+#include "concurrency_control/lock_manager/native_policy.h"
+#include "concurrency_control/lock_manager/remote_lock_manager.h"
 #include "txn/coroutine.h"
 #include "common/execution_context.h"
-#include "../src/lock/native_txn_layout.h"
+#include "../src/concurrency_control/lock_manager/native_txn_layout.h"
 #include <atomic>
 #include <chrono>
 #include <cstdlib>

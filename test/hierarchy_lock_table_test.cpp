@@ -1,6 +1,6 @@
-#include "lock/hierarchy_lock_table.h"
+#include "concurrency_control/lock_manager/hierarchy_lock_table.h"
 #include "txn/record_workload.h"
-#include "../src/txn/compact_hierarchy_plan.h"
+#include "../src/concurrency_control/hierarchy/compact_hierarchy_plan.h"
 #include <future>
 #include <iostream>
 #include <random>

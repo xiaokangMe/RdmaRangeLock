@@ -7,7 +7,7 @@
 以 .66 的 pgm_deneva_backup 为参考，核对 transport/rdma.cpp 的注册内存、storage/index_rdma_btree.cpp 的根/子/叶链偏移、storage/table.cpp 的记录区，以及 system/txn.cpp 的 read_remote_btree_index/read_remote_bt_node/read_remote_row/write_remote_row。保留这些数据路径概念，适配项目的 uint64 key/value 和公共索引/锁接口；未搬入 Deneva 的工作线程框架、协程、TPC-C 专用强转、退避和已发现的不安全释放访问。未增加第三方依赖。
 
 - 新 rrl_rdma_data_server 初始化一次注册内存；所有客户端访问同一权威树和记录，不再按客户端重新灌数。
-- 公共 offset 线格式与主机页布局在 include/index/btree.h；所有 RDMA 协议共用 BTreeRdma，避免协议间改变数据路径。
+- 公共 offset 线格式与主机页布局在 include/storage/index/btree.h；所有 RDMA 协议共用 BTreeRdma，避免协议间改变数据路径。
 - 按 key 比较逐层读取远端内部/叶节点，再读取远端记录；批量写前预检容量，在共享/排他结构 latch 下应用；页分裂维护双向叶链，删除为 tombstone。
 - 原 IRangeLockManager 方法签名不变；事务只通过稳定的索引接口访问数据，不触碰页内结构。所有读写缓冲在 Begin 前准备。
 - 读自己之前的写入在统一驱动中合并，包括点查和范围查；PrepareCommit 先于写入；所有写完成后才统一释放物理锁和 End。

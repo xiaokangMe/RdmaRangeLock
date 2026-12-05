@@ -15,11 +15,11 @@ C. Mohan. **ARIES/KVL: A Key-Value Locking Method for Concurrency Control of Mul
 
 ## 2. 代码与物理叶页
 
-- 公共接口：`include/index/aries_kvl.h`
-- 独立实现：`src/index/aries_kvl.cpp`
+- 公共接口：`include/concurrency_control/aries_kvl/aries_kvl.h`
+- 协议实现：`src/concurrency_control/aries_kvl/aries_kvl.cpp`
 - 交错、模型和并发测试：`test/aries_kvl_test.cpp`
-- CMake 目标：`rrl_aries_kvl`、`rrl_aries_kvl_test`、`rrl_aries_kvl_runner`
-- 独立 YCSB-E 驱动：`benchmarks/aries_kvl_runner.cpp`；矩阵配置：`scripts/benchmark_aries_kvl_ycsbe.py`
+- CMake 目标：`rrl_aries_kvl`、`rrl_aries_kvl_test`、`rrl_workload_runner`
+- 统一 YCSB-E 入口：`rrl_workload_runner --cc aries-kvl`；矩阵脚本调用同一 runner，并通过 `--cc` 选择协议。协议适配代码位于 `src/system/standalone/aries_kvl_adapter.cpp`。
 
 这里的页是内存中的真实 B+ 树节点：有页号、VN、SM-Bit、页 latch、父节点指针，叶页还具有 PrevPage/NextPage。内部节点有 high keys 与 child pointers。根的身份保持不变。根溢出时先把旧根内容复制到新子页，再分裂这个复制页；复制页保留为左半页，根页改成指向左右子页的内部页。插入直接改变叶页内容，满页触发分裂；删除直接移除对应 key/RID，空叶页从树和叶链移除，并向上修改父节点。
 
@@ -101,14 +101,14 @@ ctest --test-dir build-aries -R '^rrl_aries_kvl_test$' --output-on-failure
 内存与未定义行为检查：
 
 ```bash
-g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -Iinclude src/index/aries_kvl.cpp test/aries_kvl_test.cpp -o build-aries/rrl_aries_kvl_asan
+g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -Iinclude src/concurrency_control/aries_kvl/aries_kvl.cpp test/aries_kvl_test.cpp -o build-aries/rrl_aries_kvl_asan
 ASAN_OPTIONS=detect_leaks=1 timeout 120 build-aries/rrl_aries_kvl_asan
 ```
 
 并发竞态检查：
 
 ```bash
-g++ -std=c++17 -O1 -g -fsanitize=thread -pthread -Iinclude src/index/aries_kvl.cpp test/aries_kvl_test.cpp -o build-aries/rrl_aries_kvl_tsan
+g++ -std=c++17 -O1 -g -fsanitize=thread -pthread -Iinclude src/concurrency_control/aries_kvl/aries_kvl.cpp test/aries_kvl_test.cpp -o build-aries/rrl_aries_kvl_tsan
 TSAN_OPTIONS=halt_on_error=1 timeout 120 build-aries/rrl_aries_kvl_tsan
 ```
 

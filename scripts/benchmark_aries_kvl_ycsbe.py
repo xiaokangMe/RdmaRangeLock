@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent ARIES/KVL YCSB-E sweep; edit CONFIG before running."""
+"""ARIES/KVL YCSB-E sweep through the shared workload runner; edit CONFIG before running."""
 import argparse
 import csv
 import datetime
@@ -13,20 +13,21 @@ import sys
 import time
 
 CONFIG = {
+    "cc": "aries-kvl",
+    "workload": "ycsb-e",
     "skews": [0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5],
     "keys": 2**21,
     "threads": 32,
-    "trace-txns": 5000,
-    "ops": 10,
-    "range-length": 32,
+    "txns": 5000,
+    "range": 100,
     "seed": 8,
     "warmup": 10,
     "duration": 10,
     "order": 128,
-    "lock-timeout-ms": 100,
+    "wait-timeout-ms": 100,
     "max-attempts": 1000,
     "case_timeout_s": 600,
-    "binary": "build-aries-release/rrl_aries_kvl_runner",
+    "binary": "build/rrl_workload_runner",
 }
 
 
@@ -61,7 +62,7 @@ def main():
     (out / "environment.json").write_text(json.dumps(env, indent=2, ensure_ascii=False) + "\n")
     (out / "source.patch").write_text(capture(["git", "diff", "HEAD"]) + "\n")
     # Include new files too: git diff by itself does not capture untracked sources.
-    for source in [Path(__file__), root / "benchmarks/aries_kvl_runner.cpp", root / "CMakeLists.txt"]:
+    for source in [Path(__file__), root / "src/system/standalone/aries_kvl_adapter.cpp", root / "CMakeLists.txt"]:
         (out / source.name).write_bytes(source.read_bytes())
     fields = ["theta", "tps", "commits", "attempts", "deadlocks", "timeouts", "exhausted", "unfinished", "late_commits", "committed_scans", "committed_inserts", "committed_scan_rows", "drain_s", "lock_requests", "lock_waits", "splits", "final_size", "load_s", "valid"]
     print("RESULT_DIR=" + str(out), flush=True)
@@ -73,7 +74,7 @@ def main():
             for key, value in CONFIG.items():
                 if key not in ["skews", "case_timeout_s", "binary"]:
                     cmd += ["--" + key, str(value)]
-            cmd += ["--theta", str(theta)]
+            cmd += ["--zipf", str(theta)]
             tag = "theta-" + str(theta)
             (out / (tag + ".command.json")).write_text(json.dumps(cmd, indent=2) + "\n")
             print("START theta=" + str(theta), flush=True)

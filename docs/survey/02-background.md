@@ -21,8 +21,8 @@
 
 ## 与实现的对应
 
-- 单线程 B+ 树：`src/index/`（v1），提供 `scan_range(lo, hi)` 与页级布局
-- 数据结构定义：`include/index/btree.h`
+- 单线程 B+ 树：`src/storage/index/`（v1），提供 `scan_range(lo, hi)` 与页级布局
+- 数据结构定义：`include/storage/index/btree.h`
 
 ## 待补充
 

@@ -1,6 +1,6 @@
 #include "txn/shared_dataset.h"
-#include "lock/native_policy.h"
-#include "lock/range_batch.h"
+#include "concurrency_control/lock_manager/native_policy.h"
+#include "concurrency_control/lock_manager/range_batch.h"
 #include <iostream>
 #include <functional>
 using namespace rrl;

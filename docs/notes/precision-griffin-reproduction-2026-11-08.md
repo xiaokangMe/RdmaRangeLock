@@ -26,13 +26,13 @@
 
 | 原文机制 | 当前代码 | 统一架构适配 |
 |---|---|---|
-| Jordan §4.1：Lp 读谓词，Lu 实际更新元组；只检查 Lp × Lu | include/common/range.h, src/txn/precision_plan.h | 区间包含一个实际更新 key；Lu 不允许写范围 |
+| Jordan §4.1：Lp 读谓词，Lu 实际更新元组；只检查 Lp × Lu | include/common/range.h, src/concurrency_control/precision/precision_plan.h | 区间包含一个实际更新 key；Lu 不允许写范围 |
 | Jordan §4.1：修改/删除隐含读，唯一键插入隐含不存在检查 | precision_point() | 每个写操作先登记点 Lp 再登记点 Lu，严格禁止遗漏 |
 | Jordan §4.2：P(t) 判定，不求谓词交集可满足性 | RangeLock::conflicts() | 单键区间 contains(key)；不是一般表达式求值器 |
 | Jordan §4.3：两阶段持锁 | src/txn/policy_workload.cpp | 共用 prepare_commit / 私有写集发布 / 统一释放；无提前释放 |
 | Griffin 算法2：Insert/Delete × Scan | GriffinPredicate/GriffinUpdate | 原文发布后检查改为分片内原子检查并发布，排除并发双方漏检 |
 | Griffin §V-A：索引实验未覆盖记录内容隔离 | PolicyProtocol::Griffin | 补 record S/X，允许统一多操作事务；不声称是原论文单操作实验 |
-| Griffin §IV：hash 点访问，树只存 key，扫描值回 hash 读取 | src/index/griffin.cpp | 标准库分片 hash + 现有 BTreeLatch；不是原文 lock-free hash / OpenBwTree |
+| Griffin §IV：hash 点访问，树只存 key，扫描值回 hash 读取 | src/concurrency_control/griffin/griffin.cpp | 标准库分片 hash + 现有 BTreeLatch；不是原文 lock-free hash / OpenBwTree |
 | Griffin 算法1：同步后再删除 committed Lu | pending, queue, synchronize() | txn 层 active Lu 正常持有；提交阶段在 index 建立无 txn 身份的 pending 元数据，同步后才清除 |
 | Griffin 算法1：abort 回滚未提交 hash 变动 | 共用事务 pending 私有写集 | 改为提交许可前不写 hash，abort 丢弃私有写集，无需物理回滚 |
 | Griffin 算法1：专用 sync manager | 专用线程 + FIFO 批次队列 | 条件变量按需唤醒，不采用定时轮询；不实现 PPL 的去中心化替代 |

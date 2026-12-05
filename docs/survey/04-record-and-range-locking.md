@@ -43,7 +43,7 @@ T1 的两次读不一致。记录锁无法阻止，因为步骤 2 插入的行**
 ## 与实现的对应
 
 - 公用事务语义：src/txn/policy_workload.cpp；兼容驱动：src/txn/workload.cpp
-- 公用锁表：src/lock/；区间与兼容：include/common/range.h、types.h
+- 公用锁表：src/concurrency_control/lock_manager/；区间与兼容：include/common/range.h、types.h
 - 幻读反例与防护：test/v3_phantom_test.cpp、v4_gap_lock_test.cpp、v5_next_key_test.cpp；v3 测试通过表示成功展示幻读，不是允许测试失败
 - 论文语义契约：test/locking_paper_contract.h，本地及真实 RDMA 后端共用
 - 旧数据：experiments/results/，每个表按其代码 commit 解释

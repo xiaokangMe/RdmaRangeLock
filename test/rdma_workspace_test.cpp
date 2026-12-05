@@ -1,5 +1,5 @@
 // Real-QP regression: allocation boundaries, reusable snapshots, exception cleanup.
-#include "lock/remote_lock_manager.h"
+#include "concurrency_control/lock_manager/remote_lock_manager.h"
 #include <array>
 #include <condition_variable>
 #include <chrono>

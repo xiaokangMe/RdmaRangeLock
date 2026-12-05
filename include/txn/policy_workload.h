@@ -1,5 +1,5 @@
 #pragma once
-#include "lock/wait_policy.h"
+#include "concurrency_control/lock_manager/wait_policy.h"
 #include "common/latency_histogram.h"
 #include <functional>
 namespace rrl {

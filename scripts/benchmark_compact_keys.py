@@ -14,8 +14,8 @@ runner=str(Path(args.runner).resolve())
 metadata={'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
           'platform':platform.platform(),'affinity':sorted(os.sched_getaffinity(0)),
           'loadavg':os.getloadavg(),'arguments':vars(args)}
-sources=['CMakeLists.txt','benchmarks/workload_runner.cpp','include/lock/classic_lock_table.h',
-         'include/lock/record_lock_table.h','include/txn/policy_workload.h','include/txn/record_workload.h',
+sources=['CMakeLists.txt','benchmarks/workload_runner.cpp','include/concurrency_control/lock_manager/classic_lock_table.h',
+         'include/concurrency_control/lock_manager/record_lock_table.h','include/txn/policy_workload.h','include/txn/record_workload.h',
          'src/txn/record_workload.cpp','test/classic_lock_table_test.cpp','test/compact_key_runner_test.py',
          'scripts/benchmark_compact_keys.py']
 metadata['sha256']={name:hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in sources}

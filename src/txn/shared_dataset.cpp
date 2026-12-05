@@ -10,7 +10,7 @@ TreeSeed make_shared_seed(const WorkloadTrace& trace) {
     // Deneva loads records before running transactions. Construct that image
     // directly; building a throwaway local index here wastes O(table) nodes
     // on both the data server and every one-sided client at large scale.
-    if(deneva_insert_trace(trace.config())) {
+    if(deneva_insert_trace(trace.config()) || official_ycsb_e(trace.config())) {
         TreeSeed seed;seed.reserve(trace.config().key_count);
         for(std::size_t k=0;k<trace.config().key_count;++k)
             seed.emplace_back(workload_seed_key(trace.config(),k),k);

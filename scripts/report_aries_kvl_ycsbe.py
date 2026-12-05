@@ -87,7 +87,7 @@ def main():
         "- `summary.csv`：逐点结果汇总；`theta-*.json`：完整原始结果；`theta-*.stderr.log`：装载和阶段日志；`theta-*.command.json`：完整命令。",
         "- `environment.json`：CPU/编译器、配置、分支、基线提交、可执行文件 SHA256；`source.patch` 与源文件快照保存当时的 benchmark 代码。",
         "- `scripts/benchmark_aries_kvl_ycsbe.py` 的 CONFIG 集中设置所有可变参数；同一个脚本一次顺序运行九点。",
-        "- 正式构建目标：`cmake -S . -B build-aries-release -DCMAKE_BUILD_TYPE=Release`，然后 `cmake --build build-aries-release --target rrl_aries_kvl_runner -j8`。",
+        "- 正式构建目标：`cmake -S . -B build-aries-release -DCMAKE_BUILD_TYPE=Release`，然后 `cmake --build build --target rrl_workload_runner -j8`。",
         "- 运行：`python3 -u scripts/benchmark_aries_kvl_ycsbe.py`；生成图表：`python3 scripts/report_aries_kvl_ycsbe.py <结果目录>`。", "",
         f'远端原始目录：`/home/dell/RdmaRangeLock-nextkey-paper-20261117/reports/{folder.name}`。目录时间取自远端系统时钟；以 environment.json 的主机、源码和二进制 hash 追溯，不以目录日期判断代码版本。', "",
         f'基线提交：`{env["git_head"]}`；二进制 SHA256：`{env["binary_sha256"]}`。', "",

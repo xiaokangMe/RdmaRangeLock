@@ -10,7 +10,7 @@
 // contention (root_guard_ / writer_guard_) from logical contention on the same key.
 // Everything before the timed region is setup and must not be counted as throughput.
 
-#include "index/btree.h"
+#include "storage/index/btree.h"
 
 #include <atomic>
 #include <chrono>

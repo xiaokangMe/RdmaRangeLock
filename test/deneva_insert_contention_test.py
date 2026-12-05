@@ -12,7 +12,7 @@ tables = {'record-2pl': 'record', 'next-key': 'key', 'gap-lock': 'key',
 rows = []
 for cc, table in tables.items():
     for policy in ('no-wait', 'wait-die', 'wound-wait'):
-        cmd = [runner, '--index', 'v2', '--cc', cc, '--workload', 'ycsb-e',
+        cmd = [runner, '--index', 'v2', '--cc', cc, '--workload', 'ycsb-e-skew',
                '--ycsb-insert-behavior', 'deneva', '--keys', '16384', '--txns', '256',
                '--ops', '10', '--range', '32', '--threads', '32', '--zipf', '1.3',
                '--duration', '1', '--wait-policy', policy, '--execution-mode', 'threads',

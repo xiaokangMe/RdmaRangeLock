@@ -18,7 +18,7 @@ latch coupling 的做法：持有父节点 latch → 获取子节点 latch → �
 
 ## 与实现的对应
 
-- 实现：`src/index/`（v2），与 v1 共用同一套页布局
+- 实现：`src/storage/index/`（v2），与 v1 共用同一套页布局
 - 对比基线：v1 单线程
 - 压力测试：`test/stress_latch_coupling.cpp`，检测结构损坏与死锁
 

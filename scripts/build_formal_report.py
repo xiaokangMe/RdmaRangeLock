@@ -128,7 +128,7 @@ figures = [
 
 problems = [
     ("A", "bucket 宽度的最优值随负载反转，固定值无法两用",
-     "fig05；`include/lock/remote_lock_manager.h` / `src/txn/workload.cpp`",
+     "fig05；`include/concurrency_control/lock_manager/remote_lock_manager.h` / `src/txn/workload.cpp`",
      "YCSB-E 上 256 > 64 > 16，YCSB-A 上 16 > 64 > 256，两条曲线完全反序。"
      "矩阵固定 bucket=64，两类负载都不占优。",
      "v6 的结论不能写成「层级锁更好」，必须绑定 bucket 宽度与负载类型；"
@@ -140,7 +140,7 @@ problems = [
      "v3（只锁行）在这一轮不会产生幻读，v4/v5 防住的幻读本来就不存在；"
      "三者的差别只剩锁数量。项目的核心命题仍然悬空。"),
     ("C", "无锁基线自己也随线程下降 3~6 倍，索引层是独立瓶颈",
-     "`include/index/btree.h`、`src/index/v2_btree_latch.cpp`",
+     "`include/storage/index/btree.h`、`src/storage/index/v2_btree_latch.cpp`",
      "`none` 从 t1 到 t32：YCSB-A 243k→42.8k、YCSB-E 176k→68.3k、TPC-C payment 551k→176k。"
      "没有任何事务锁参与也恶化到这一步，指向 `BTreeLatch` 的 `root_guard_` / `writer_guard_`。",
      "在任何并发结论成立之前，这一层要先解决；否则所有曲线都是两个瓶颈叠加的形状。"),
@@ -157,7 +157,7 @@ problems = [
      "同一张图里并列会被读成「payment 更轻」。要么让 payment 也遵守 ops 参数，"
      "要么在报告里明确标注两者事务成本不同构。"),
     ("F", "锁表容量上限被误当成冲突（跨主机）",
-     "`include/lock/remote_lock_manager.h` 的 `kRemoteLockSlotsPerShard = 64`",
+     "`include/concurrency_control/lock_manager/remote_lock_manager.h` 的 `kRemoteLockSlotsPerShard = 64`",
      "单线程单客户端、`lock_conflicts` 恒为 0 的前提下，中止率仍随「每事务持锁数」单调上升："
      "range 1/4/16/32 → 20/48/159/258 把锁 → 0/0/7/51 次中止。",
      "跨主机那 432 个 case 一个都没跑。要么把槽数提到 512，要么把 capacity 与 conflict 分开计数。"),

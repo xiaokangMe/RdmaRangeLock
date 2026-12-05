@@ -1,4 +1,4 @@
-#include "lock/record_lock_table.h"
+#include "concurrency_control/lock_manager/record_lock_table.h"
 #include "txn/record_workload.h"
 #include <future>
 #include <iostream>

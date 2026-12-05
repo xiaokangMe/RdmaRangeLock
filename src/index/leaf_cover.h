@@ -1,5 +1,5 @@
 #pragma once
-#include "index/btree.h"
+#include "storage/index/btree.h"
 #include <stdexcept>
 namespace rrl::detail {
 // Metadata snapshots use only short index latches. Transaction code locks

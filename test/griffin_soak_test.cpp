@@ -1,5 +1,5 @@
 // Long-lived structural correctness stress, not a performance benchmark.
-#include "index/griffin.h"
+#include "concurrency_control/griffin/griffin.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>

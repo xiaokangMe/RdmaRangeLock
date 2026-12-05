@@ -82,7 +82,7 @@ lock_acquires=888 lock_conflicts=0 lock_capacity_aborts=0 lock_gate_aborts=387
 
 ### 3.1 `unlock_all` 抢不到门就一把锁都不释放
 
-`src/lock/remote_lock_manager.cpp:346`
+`src/concurrency_control/lock_manager/remote_lock_manager.cpp:346`
 
 ```cpp
 RC RemoteLockManager::unlock_all(txnid_t txn_id) {
@@ -113,7 +113,7 @@ RC RemoteLockManager::unlock_all(txnid_t txn_id) {
 
 ### 3.2 无界区间直接映射到全部 16 片
 
-`src/lock/remote_lock_manager.cpp:126`
+`src/concurrency_control/lock_manager/remote_lock_manager.cpp:126`
 
 ```cpp
 if (!range.has_start || !range.has_end) {
@@ -139,7 +139,7 @@ v6 的根意向锁用的正是 `KeyRangeEnt::unbounded()`（`run_hierarchical_lo
    且中止构成与锁协议无关。此时跑出来的「rdma-next-key vs rdma-hierarchical」
    曲线测的是 gate 竞争，不是锁协议。
 2. **本地锁表不受影响。** `LockManager` 的分片是按区间取片的，且 `unlock_all`
-   逐片处理（见 `src/lock/lock_manager.cpp`），没有 all-or-nothing 问题。
+   逐片处理（见 `src/concurrency_control/lock_manager/lock_manager.cpp`），没有 all-or-nothing 问题。
 3. **单线程 RDMA 的结果仍然可用。** t=1 时 gate 无竞争，0 中止，
    容量与语义都正常 —— 这一档的数据可以进文章，标注为「单客户端基线」。
 

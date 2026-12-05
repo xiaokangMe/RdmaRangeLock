@@ -45,7 +45,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     runner = (root / CONFIG["runner"]).resolve()
     sources = ["CMakeLists.txt", "benchmarks/workload_runner.cpp", "src/txn/record_workload.cpp",
-               "src/txn/compact_exact_plan.h", "include/lock/record_lock_table.h",
+               "src/concurrency_control/key_range/compact_exact_plan.h", "include/concurrency_control/lock_manager/record_lock_table.h",
                "include/txn/policy_workload.h", "include/txn/record_workload.h",
                "test/compact_exact_plan_test.cpp", "test/compact_exact_runner_test.py",
                "scripts/benchmark_compact_exact.py"]

@@ -45,7 +45,7 @@
 正文每个断言后面标注证据来源，格式：
 
 ```
-（实现：src/lock/v5_next_key_lock.cpp / 数据：experiments/results/v5_range_scan.csv）
+（实现：src/concurrency_control/lock_manager/v5_next_key_lock.cpp / 数据：experiments/results/v5_range_scan.csv）
 ```
 
 没有实现或数据支撑的段落，标记 `TODO(未验证)`，不进入初稿。

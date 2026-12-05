@@ -13,9 +13,9 @@ p.add_argument('--sensitivity',action='store_true');a=p.parse_args()
 out=Path(a.output);out.mkdir(parents=True,exist_ok=False);runner=str(Path(a.runner).resolve())
 threads=[int(x) for x in a.threads.split(',')];widths=[int(x) for x in a.widths.split(',')]
 policies=a.policies.split(',');rows=[];failures=[];number=0
-files=['CMakeLists.txt','benchmarks/workload_runner.cpp','include/lock/hierarchy_lock_table.h',
- 'include/txn/policy_workload.h','include/txn/record_workload.h','src/txn/hierarchical_plan.h',
- 'src/txn/compact_hierarchy_plan.h','src/txn/record_workload.cpp','test/hierarchy_lock_table_test.cpp',
+files=['CMakeLists.txt','benchmarks/workload_runner.cpp','include/concurrency_control/lock_manager/hierarchy_lock_table.h',
+ 'include/txn/policy_workload.h','include/txn/record_workload.h','src/concurrency_control/hierarchy/hierarchical_plan.h',
+ 'src/concurrency_control/hierarchy/compact_hierarchy_plan.h','src/txn/record_workload.cpp','test/hierarchy_lock_table_test.cpp',
  'test/compact_hierarchy_runner_test.py','scripts/benchmark_compact_hierarchy.py']
 meta={'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'platform':platform.platform(),
  'affinity':sorted(os.sched_getaffinity(0)),'loadavg':os.getloadavg(),'arguments':vars(a),

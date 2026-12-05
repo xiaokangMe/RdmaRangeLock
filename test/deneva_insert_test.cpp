@@ -1,6 +1,6 @@
 #include "txn/record_workload.h"
 #include "txn/shared_dataset.h"
-#include "lock/record_lock_table.h"
+#include "concurrency_control/lock_manager/record_lock_table.h"
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -35,7 +35,7 @@ int main() {
         check(ok && tree.size()==1601 && tree.validate(),"concurrent duplicate splits");
         check(tree.scan_range(KeyRangeEnt::point(10000)).size()==1601,"concurrent duplicates visible");
     }
-    WorkloadConfig c;c.kind=WorkloadKind::YcsbE;c.deneva_ycsb_insert=true;
+    WorkloadConfig c;c.kind=WorkloadKind::YcsbESkew;c.deneva_ycsb_insert=true;
     c.key_count=128;c.transaction_count=1000;c.range_length=8;c.zipf_theta=0;
     const auto generated=WorkloadTrace::generate(c),repeat=WorkloadTrace::generate(c);
     std::size_t inserts=0,scans=0;

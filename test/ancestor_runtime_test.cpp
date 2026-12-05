@@ -1,8 +1,8 @@
-#include "lock/object_lock_manager.h"
-#include "lock/native_policy.h"
+#include "concurrency_control/lock_manager/object_lock_manager.h"
+#include "concurrency_control/lock_manager/native_policy.h"
 #include "txn/shared_dataset.h"
 #include "rdma/rdma_transport.h"
-#include "../src/txn/leaf_hierarchy.h"
+#include "../src/concurrency_control/hierarchy/leaf_hierarchy.h"
 #include <cstdlib>
 #include <functional>
 #include <iostream>

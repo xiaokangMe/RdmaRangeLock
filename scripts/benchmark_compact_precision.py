@@ -44,8 +44,8 @@ def main():
         if time.monotonic()-start>CONFIG['max_idle_wait']:raise RuntimeError('other campaign still running')
         print('waiting for other campaigns '+str(other_campaigns()),flush=True);time.sleep(10)
     files=['CMakeLists.txt','benchmarks/workload_runner.cpp','include/txn/policy_workload.h',
-           'include/txn/record_workload.h','include/lock/record_lock_table.h',
-           'src/txn/precision_workload.cpp','src/txn/compact_precision_plan.h',
+           'include/txn/record_workload.h','include/concurrency_control/lock_manager/record_lock_table.h',
+           'src/txn/precision_workload.cpp','src/concurrency_control/precision/compact_precision_plan.h',
            'test/compact_precision_test.cpp','test/compact_precision_runner_test.py',
            'scripts/benchmark_compact_precision.py']
     metadata={'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'config':CONFIG,

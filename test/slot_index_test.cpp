@@ -1,4 +1,4 @@
-#include "lock/slot_index.h"
+#include "concurrency_control/lock_manager/slot_index.h"
 
 #include <cstdint>
 #include <iostream>

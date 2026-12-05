@@ -1,9 +1,9 @@
 // Lomet VLDB 1993 KRL modes and Graefe TODS 2010 orthogonal key/gap modes.
 // The test pins the mode tables to concrete lock plans and conflict outcomes,
 // including the example used in the paper comparison: reading absent key 15.
-#include "index/btree.h"
-#include "lock/lock_manager.h"
-#include "../src/txn/key_range_plan.h"
+#include "storage/index/btree.h"
+#include "concurrency_control/lock_manager/lock_manager.h"
+#include "../src/concurrency_control/key_range/key_range_plan.h"
 
 #include <cstdint>
 #include <iostream>

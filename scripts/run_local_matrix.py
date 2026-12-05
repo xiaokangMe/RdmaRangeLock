@@ -25,6 +25,7 @@ LOCAL_PROTOCOLS = (
     "hierarchical",
     "exact-range",
 )
+ADAPTER_PROTOCOLS = ("aries-kvl", "leaf-range-kvl")
 WAIT_POLICIES = ("no-wait", "wait-die", "wound-wait")
 WORKLOADS = ("ycsb-a", "ycsb-e", "ycsb-e-skew")
 
@@ -85,6 +86,56 @@ def theta_value(value: str) -> float:
 
 
 def csv_row(output: str) -> dict[str, str]:
+    stripped = output.strip()
+    if stripped.startswith("{"):
+        result = json.loads(stripped)
+        measurement = result["measurement"]
+        metrics = result.get("metrics", {})
+        attempts = int(measurement["attempts"])
+        committed = int(measurement["commits"])
+        window_ns = int(float(measurement["window_s"]) * 1_000_000_000)
+        algorithm = str(result.get("algorithm", "adapter"))
+        protocol = "aries-kvl" if algorithm == "aries-kvl-paper" else algorithm
+        lock_acquires = metrics.get("lock_requests", 0)
+        if protocol == "leaf-range-kvl":
+            lock_acquires = sum(metrics.get(key, 0) for key in
+                                ("leaf_s_acquires", "leaf_x_acquires", "key_acquires"))
+        scans = int(measurement.get("committed_scans", 0))
+        inserts = int(measurement.get("committed_inserts", 0))
+        rows = int(measurement.get("committed_scan_rows", 0))
+        return {
+            "workload": "ycsb-e",
+            "index": "v2",
+            "cc": protocol,
+            "threads": str(result.get("threads", "")),
+            "transactions": str(attempts),
+            "committed": str(committed),
+            "aborted": str(max(0, attempts - committed)),
+            "operations": str(scans + inserts),
+            "reads": str(scans),
+            "updates": "0",
+            "inserts": str(inserts),
+            "deletes": "0",
+            "range_reads": str(scans),
+            "rows_found": str(rows),
+            "rows_scanned": str(rows),
+            "rows_rechecked": "0",
+            "lock_acquires": str(lock_acquires),
+            "lock_conflicts": str(measurement.get("conflicts", 0) + measurement.get("deadlocks", 0) + measurement.get("timeouts", 0)),
+            "elapsed_ns": str(window_ns),
+            "throughput_committed_txn_s": str(measurement["tps"]),
+            "throughput_attempt_txn_s": str(attempts / float(measurement["window_s"])),
+            "trace_zipf_theta": str(result.get("theta", "")),
+            "trace_key_count": str(result.get("keys", "")),
+            "trace_transaction_count": str(result.get("trace_txns", "")),
+            "trace_operations_per_transaction": "1",
+            "trace_range_length": str(result.get("range_length", "")),
+            "trace_seed": str(result.get("seed", "")),
+            "index_entries_final": str(result.get("final_size", "")),
+            "wait_policy": str(result.get("wait_policy", result.get("policy", "protocol-default"))),
+            "unfinished": str(measurement.get("unfinished", 0)),
+            "retry_exhausted": str(measurement.get("exhausted", 0)),
+        }
     lines = [line for line in output.splitlines() if line.strip()]
     if len(lines) < 2:
         raise RuntimeError("runner did not return a CSV header and row")
@@ -106,8 +157,10 @@ def cases(args: argparse.Namespace):
             for range_length in ranges:
                 for protocol in args.protocols:
                     widths = args.buckets if protocol == "hierarchical" else (args.default_bucket,)
-                    protocol_policies = ("no-wait",) if protocol in ("none", "citron") else policies
+                    protocol_policies = ("protocol-default",) if protocol in ("none", "citron", "aries-kvl") else policies
                     for bucket, wait_policy in itertools.product(widths, protocol_policies):
+                        if protocol in ADAPTER_PROTOCOLS and workload != "ycsb-e":
+                            continue
                         yield {
                             "profile": profile,
                             "zipf": theta,
@@ -144,7 +197,7 @@ def main() -> int:
     parser.add_argument("--hotspot-data-fractions", nargs="+", type=hotspot_data_fraction, default=defaults["hotspot_data_fractions"])
     parser.add_argument("--hotspot-opn-fractions", nargs="+", type=lambda v: finite_fraction(float(v), "hotspot operation fraction"), default=defaults["hotspot_opn_fractions"])
     parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=defaults["workloads"])
-    parser.add_argument("--protocols", nargs="+", choices=LOCAL_PROTOCOLS, default=defaults["protocols"])
+    parser.add_argument("--protocols", nargs="+", choices=LOCAL_PROTOCOLS + ADAPTER_PROTOCOLS, default=defaults["protocols"])
     parser.add_argument("--wait-policies", nargs="+", choices=WAIT_POLICIES, default=defaults["wait_policies"])
     parser.add_argument("--ranges", nargs="+", type=int, default=defaults["ranges"])
     parser.add_argument("--buckets", nargs="+", type=int, default=defaults["buckets"])
@@ -249,7 +302,7 @@ def main() -> int:
             "--duration", str(args.duration), "--warmup", str(args.warmup), "--format", "csv",
             "--execution-mode", "threads", "--coroutines", "1",
         ]
-        if case["cc"] != "none":
+        if case["cc"] not in ("none", "aries-kvl"):
             command += ["--wait-policy", case["wait_policy"], "--max-attempts", str(args.max_attempts),
                         "--wait-timeout-ms", str(args.wait_timeout_ms), "--lock-budget", str(args.lock_budget)]
         if case["cc"] in ("next-key", "gap-lock", "prior-key", "lomet-krl", "graefe-modes"):

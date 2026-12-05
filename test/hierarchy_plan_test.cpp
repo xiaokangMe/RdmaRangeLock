@@ -1,5 +1,5 @@
 #include "hierarchy_contract.h"
-#include "lock/lock_manager.h"
+#include "concurrency_control/lock_manager/lock_manager.h"
 int main() {
     hierarchy_test::plan_contract();
     rrl::LockManager manager;

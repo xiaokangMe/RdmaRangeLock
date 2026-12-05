@@ -1,5 +1,5 @@
 #pragma once
-#include "lock/lock_manager.h"
+#include "concurrency_control/lock_manager/lock_manager.h"
 #include <stdexcept>
 namespace granularity_contract {
 using namespace rrl;

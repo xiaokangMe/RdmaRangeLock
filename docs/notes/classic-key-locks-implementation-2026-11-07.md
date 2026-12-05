@@ -2,7 +2,7 @@
 
 ## 完成范围与依据
 
-按用户要求先修 gap-lock、next-key，再增加 prior-key；本地和 RDMA 共用 src/txn/key_range_plan.h 与同一个事务驱动。旧 run_gap_lock/run_next_key_lock 入口也转入该驱动，保留单次尝试与调用者线程数，不再运行旧的查询端点近似。IRangeLockManager 签名不变。
+按用户要求先修 gap-lock、next-key，再增加 prior-key；本地和 RDMA 共用 src/concurrency_control/key_range/key_range_plan.h 与同一个事务驱动。旧 run_gap_lock/run_next_key_lock 入口也转入该驱动，保留单次尝试与调用者线程数，不再运行旧的查询端点近似。IRangeLockManager 签名不变。
 
 | 协议 | 本次机制 | 依据 |
 |---|---|---|

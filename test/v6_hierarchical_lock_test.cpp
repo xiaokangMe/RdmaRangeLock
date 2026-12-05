@@ -1,5 +1,5 @@
-#include "index/btree.h"
-#include "lock/lock_manager.h"
+#include "storage/index/btree.h"
+#include "concurrency_control/lock_manager/lock_manager.h"
 
 #include <condition_variable>
 #include <iostream>

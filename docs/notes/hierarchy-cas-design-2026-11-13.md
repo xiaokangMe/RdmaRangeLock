@@ -16,7 +16,7 @@
 
 同一事务重复请求先做能力合并；不能按 enum 大小取 max。例如 `S + IX = SIX`、`S + IS = S`、`IX + IS = IX`、`SIX + X = X`。兼容判断排除该事务已经持有的贡献。
 
-固定桶命名沿用 `src/txn/hierarchical_plan.h`：`bucket = key / width`，不是 B+ 树物理节点。bucket 状态与 record 状态属于不同资源空间，即使 width=1、区间数值相同，也不能共享一个状态字。
+固定桶命名沿用 `src/concurrency_control/hierarchy/hierarchical_plan.h`：`bucket = key / width`，不是 B+ 树物理节点。bucket 状态与 record 状态属于不同资源空间，即使 width=1、区间数值相同，也不能共享一个状态字。
 
 范围扫描锁住所有相交 bucket 的 S，包括没有返回记录的 bucket；同桶有写则合并为 SIX，并为实际写入 key 保留 record X。纯点写为 bucket IX + record X，不能把整个 bucket 升成 X。bucket S/SIX 已覆盖的 record S 不再请求。
 

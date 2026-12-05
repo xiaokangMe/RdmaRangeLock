@@ -34,10 +34,10 @@ Deneva 源码核验：pgm_deneva_backup，Git HEAD a1a2f4630f87753e5f419fb3bfd22
 - include/common/types.h：四模式兼容与合并。IS 与 IX 兼容；S 与 IX 不兼容；S+IX 向 X 保守合并，不能声称已实现 SIX 的并发度。
 - src/txn/policy_workload.cpp::run_policy_workload：本地和 RDMA 共用的运行时语义，包括锁后复扫、own-write、prepare→apply_batch→unlock→end。
 - src/txn/workload.cpp：保留的旧驱动，gap/next-key 使用相同的查询边界近似；不能只修新驱动而遗漏旧入口。
-- src/txn/hierarchical_plan.h：固定分区资源树；src/txn/leaf_hierarchy.h：物理对象资源树和加锁后重新覆盖检查。
-- src/lock/native_policy.cpp：年龄、attempt generation、wound/commit 仲裁。不得在受害者仍可写时偷走其物理锁。
-- src/lock/lock_manager.cpp、remote_lock_manager.cpp、object_lock_manager.cpp：统一锁语义的本地/区间 RDMA/对象 RDMA 后端；布局差异不自动构成新的锁算法。
-- src/index/rdma_btree.cpp：权威索引与记录均在远端；本地持临时副本，不是“远端只有锁表”。结构 latch 与事务 lock 的开销需分开观察。
+- src/concurrency_control/hierarchy/hierarchical_plan.h：固定分区资源树；src/concurrency_control/hierarchy/leaf_hierarchy.h：物理对象资源树和加锁后重新覆盖检查。
+- src/concurrency_control/lock_manager/native_policy.cpp：年龄、attempt generation、wound/commit 仲裁。不得在受害者仍可写时偷走其物理锁。
+- src/concurrency_control/lock_manager/lock_manager.cpp、remote_lock_manager.cpp、object_lock_manager.cpp：统一锁语义的本地/区间 RDMA/对象 RDMA 后端；布局差异不自动构成新的锁算法。
+- src/storage/index/rdma_btree.cpp：权威索引与记录均在远端；本地持临时副本，不是“远端只有锁表”。结构 latch 与事务 lock 的开销需分开观察。
 
 ### 3.1 为什么一维 predicate 可以保留
 

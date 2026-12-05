@@ -10,8 +10,8 @@
 
 | 文件 | 职责 |
 |---|---|
-| `include/lock/wait_policy.h`、`src/lock/wait_policy.cpp` | 独立生命周期接口、年龄判定、CV 等待、wound、提交仲裁 |
-| `src/lock/wait_control.cpp`、`benchmarks/wait_coordinator.cpp` | TCP 控制面服务与每 worker 一个客户端连接 |
+| `include/concurrency_control/lock_manager/wait_policy.h`、`src/concurrency_control/lock_manager/wait_policy.cpp` | 独立生命周期接口、年龄判定、CV 等待、wound、提交仲裁 |
+| `src/concurrency_control/lock_manager/wait_control.cpp`、`benchmarks/wait_coordinator.cpp` | TCP 控制面服务与每 worker 一个客户端连接 |
 | `src/txn/policy_workload.cpp` | 所有协议共用的事务执行、重试、延迟与释放顺序 |
 | `include/common/latency_histogram.h` | 固定 3776 桶统计；计时结束后导出完整桶 |
 | `benchmarks/workload_runner.cpp` | JSON/CLI 配置、新 CSV schema、旧模式兼容 |

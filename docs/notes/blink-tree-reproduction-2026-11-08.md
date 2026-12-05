@@ -4,11 +4,11 @@
 
 本实现依据 Lehman–Yao，Efficient Locking for Concurrent Operations on B-Trees（1981）。论文 PDF 保存在本机项目的 papers/Lehman-Yao-1981-Efficient-Locking-Blink-Trees.pdf。
 
-B-link 节点增加 high key 和右兄弟指针。查找或下降发现 key 大于等于 high_key 时沿右链接继续；分裂先发布右节点、右链接和左节点的 high key，再把 separator 插入父节点。结构 latch 只保护一次结构修改，事务级范围锁仍由 src/lock/ 和 src/txn/ 独立管理。
+B-link 节点增加 high key 和右兄弟指针。查找或下降发现 key 大于等于 high_key 时沿右链接继续；分裂先发布右节点、右链接和左节点的 high key，再把 separator 插入父节点。结构 latch 只保护一次结构修改，事务级范围锁仍由 src/concurrency_control/lock_manager/ 和 src/txn/ 独立管理。
 
 ## 本地实现
 
-BTreeBlink 位于 src/index/v3_blink_tree.cpp，共用 BTreePage、key 比较和 BTreeIndex 接口。普通叶页插入只取得叶页 exclusive latch；叶分裂、内部节点分裂、根创建和根收缩在 root guard 的结构临界区完成。每次结构变化重建各层右链接和 high key；查找、范围扫描、key-neighbor 与层级覆盖接口均能沿 B-link 右链完成边界纠正。
+BTreeBlink 位于 src/storage/index/v3_blink_tree.cpp，共用 BTreePage、key 比较和 BTreeIndex 接口。普通叶页插入只取得叶页 exclusive latch；叶分裂、内部节点分裂、根创建和根收缩在 root guard 的结构临界区完成。每次结构变化重建各层右链接和 high key；查找、范围扫描、key-neighbor 与层级覆盖接口均能沿 B-link 右链完成边界纠正。
 
 删除沿现有项目的空叶摘除和根收缩语义执行，不引入 sibling redistribution；这保持了综述项目已有删除模型，并在结构验证中检查父子关系、叶深度、叶链、右链接和 high-key 边界。
 

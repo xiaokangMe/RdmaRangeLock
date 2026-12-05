@@ -65,7 +65,7 @@ ycsb-e t1 +1.3%、t8 −2.6%、t32 +0.3%。
 分片上限 1024 槽，一次请求最多扫 16 片。
 
 ### 改动
-新增 `include/lock/slot_index.h`：把有下界的 slot 按 `start_key` 排序，并维护 end 的**前缀最大值**。
+新增 `include/concurrency_control/lock_manager/slot_index.h`：把有下界的 slot 按 `start_key` 排序，并维护 end 的**前缀最大值**。
 查询 `[qs, qe]` 时：
 - `hi = upper_bound(starts, qe)`：所有 start ≤ qe 的区间；
 - `lo = lower_bound(max_end, qs)`：第一个"前缀最大值 ≥ qs"的位置，它之前的所有区间都结束于 qs 之前，

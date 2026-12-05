@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "index/rolex.h"
+#include "storage/index/rolex.h"
 
 #include <algorithm>
 #include <array>

@@ -1,5 +1,5 @@
-#include "../src/txn/compact_exact_plan.h"
-#include "lock/record_lock_table.h"
+#include "../src/concurrency_control/key_range/compact_exact_plan.h"
+#include "concurrency_control/lock_manager/record_lock_table.h"
 #include "txn/record_workload.h"
 #include <iostream>
 #include <random>

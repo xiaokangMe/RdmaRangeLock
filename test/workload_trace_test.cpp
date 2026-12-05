@@ -12,7 +12,22 @@ int main(){
   auto fail=[](bool ok,const char* msg){if(!ok)std::cerr<<"FAIL: "<<msg<<"\n";return ok;};
   WorkloadConfig a; a.kind=WorkloadKind::YcsbA;a.key_count=1000;a.transaction_count=100;a.operations_per_transaction=10;a.zipf_theta=0;a.seed=9;
   auto ta=WorkloadTrace::generate(a); if(!fail(ta.transactions().size()==100,"ycsb txn")||!fail(ta.transactions()[0].operations.size()==10,"ycsb ops"))return 1;
-  WorkloadConfig e=a;e.kind=WorkloadKind::YcsbE;e.range_length=8;auto te=WorkloadTrace::generate(e);size_t ranges=0,inserts=0;std::vector<Operation> range_ops,insert_ops;for(auto& t:te.transactions())for(auto& o:t.operations){ranges+=o.kind==OperationKind::RangeRead;inserts+=o.kind==OperationKind::Insert;if(o.kind==OperationKind::RangeRead)range_ops.push_back(o);if(o.kind==OperationKind::Insert)insert_ops.push_back(o);}bool overlap=false;for(const auto& r:range_ops)for(const auto& i:insert_ops)if(i.key>=r.key&&i.key<r.end_key)overlap=true;if(!fail(ranges+inserts==1000,"ycsb e mix")||!fail(!insert_ops.empty(),"ycsb e inserts")||!fail(overlap,"ycsb e phantom overlap")||!fail(te.max_key()>=1000,"range upper bound"))return 1;
+  WorkloadConfig e=a;e.kind=WorkloadKind::YcsbE;e.range_length=8;auto te=WorkloadTrace::generate(e);
+  size_t ranges=0,inserts=0;
+  for(const auto& txn:te.transactions()) {
+    if(!fail(txn.operations.size()==1,"official YCSB-E has one operation per transaction"))return 1;
+    const auto& op=txn.operations.front();
+    if(op.kind==OperationKind::RangeRead) {
+      ++ranges;
+      const auto length=op.value & 0xffffffffULL;
+      if(!fail(length>=1 && length<=8 && op.key<op.end_key,"official bounded scan"))return 1;
+    } else if(op.kind==OperationKind::Insert) ++inserts;
+    else if(!fail(false,"official YCSB-E operation kind"))return 1;
+  }
+  if(!fail(ranges+inserts==100,"official YCSB-E operation count") ||
+     !fail(inserts>0 && inserts<20,"official YCSB-E 95/5 mix") ||
+     !fail(std::string(WorkloadTrace::key_distribution(e))=="uniform","official theta-zero uniform") ||
+     !fail(te.config().operations_per_transaction==1,"effective transaction operation count"))return 1;
   WorkloadConfig p;p.kind=WorkloadKind::TpccPayment;p.key_count=10;p.transaction_count=4;auto tp=WorkloadTrace::generate(p);if(!fail(tp.transactions().size()==4,"payment txn")||!fail(tp.transactions()[0].operations.size()==3,"payment ops"))return 1;
   WorkloadConfig n=p;n.kind=WorkloadKind::TpccNewOrder;n.tpcc_items_per_order=5;auto tn=WorkloadTrace::generate(n);if(!fail(tn.transactions()[0].operations.size()==13,"new order ops"))return 1;
   for (auto kind : {WorkloadKind::YcsbA, WorkloadKind::YcsbB, WorkloadKind::YcsbE, WorkloadKind::YcsbESkew}) {
@@ -23,7 +38,8 @@ int main(){
       for(size_t i=0;i<first.transactions().size();++i) {
         const auto& x=first.transactions()[i].operations;const auto& y=second.transactions()[i].operations;
         std::set<idx_key_t> keys;
-        if(!fail(x.size()==requests,"configured request length"))return 1;
+        const auto expected_operations=kind==WorkloadKind::YcsbE?size_t{1}:requests;
+        if(!fail(x.size()==expected_operations,"configured request length"))return 1;
         for(size_t j=0;j<x.size();++j) {
           if(!fail(keys.insert(x[j].key).second,"Deneva transaction-local unique keys") ||
              !fail(x[j].key==y[j].key && x[j].kind==y[j].kind && x[j].end_key==y[j].end_key && x[j].value==y[j].value,"seed reproducibility"))return 1;
@@ -55,14 +71,13 @@ int main(){
            std::string(WorkloadTrace::name(WorkloadKind::YcsbESkew))=="ycsb-e-skew","skew identity"))return 1;
   for(double theta:{0.,.4,.7,.9,.99}) {
     WorkloadConfig c=e;c.request_distribution="zipfian";c.zipf_theta=theta;c.seed=8;c.transaction_count=1000;
-    auto old=WorkloadTrace::generate(c);c.kind=WorkloadKind::YcsbESkew;
+    auto official=WorkloadTrace::generate(c);c.kind=WorkloadKind::YcsbESkew;
     auto skew=WorkloadTrace::generate(c);
-    for(size_t i=0;i<old.transactions().size();++i) {
-      const auto& x=old.transactions()[i].operations;const auto& y=skew.transactions()[i].operations;
-      for(size_t j=0;j<x.size();++j)
-        if(!fail(x[j].key==y[j].key && x[j].kind==y[j].kind && x[j].end_key==y[j].end_key && x[j].value==y[j].value,
-                 "E-skew reuses exact E trace and RNG sequence"))return 1;
-    }
+    if(!fail(official.transactions()[0].operations.size()==1 &&
+             skew.transactions()[0].operations.size()==c.operations_per_transaction,
+             "official E and historical skew have separate transaction shapes") ||
+       !fail(std::string(WorkloadTrace::key_distribution(c))=="ordered-zipf",
+             "explicit skew zipf keeps historical ordered distribution"))return 1;
   }
   // Both scan and insertion anchors become hot; retain the 95/5 mix.
   std::array<size_t,2> hot_scans{},hot_inserts{};

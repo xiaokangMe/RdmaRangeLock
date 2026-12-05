@@ -29,8 +29,8 @@ next-key lock 的问题在于**锁的数量与扫描宽度成正比**。扫描 1
 
 ## 与实现的对应
 
-- 固定桶资源树：src/txn/hierarchical_plan.h；实际 B+ 树祖先/叶对象资源树：src/txn/leaf_hierarchy.h；兼容与存储由 src/lock/ 提供。这两者均不等于 Graefe separator-key 的逻辑命名与 SMO 锁复制
-- 运行时粒度转换：src/txn/bucket_runtime.h；升级先覆盖后移除冗余细锁，降级先恢复全部历史记录/扫描谓词再减弱父模式。DAG 规划：src/txn/dag_hierarchy.h，写遍历全部父路径。
+- 固定桶资源树：src/concurrency_control/hierarchy/hierarchical_plan.h；实际 B+ 树祖先/叶对象资源树：src/concurrency_control/hierarchy/leaf_hierarchy.h；兼容与存储由 src/concurrency_control/lock_manager/ 提供。这两者均不等于 Graefe separator-key 的逻辑命名与 SMO 锁复制
+- 运行时粒度转换：src/concurrency_control/hierarchy/bucket_runtime.h；升级先覆盖后移除冗余细锁，降级先恢复全部历史记录/扫描谓词再减弱父模式。DAG 规划：src/concurrency_control/hierarchy/dag_hierarchy.h，写遍历全部父路径。
 - 对照：v5 的锁数量作为基线
 - 指标采集：`statistics/` 记录每个事务持有的锁条目数
 

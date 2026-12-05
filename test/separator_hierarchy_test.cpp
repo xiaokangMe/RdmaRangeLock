@@ -1,6 +1,6 @@
-#include "index/btree.h"
-#include "lock/lock_manager.h"
-#include "../src/txn/hierarchical_plan.h"
+#include "storage/index/btree.h"
+#include "concurrency_control/lock_manager/lock_manager.h"
+#include "../src/concurrency_control/hierarchy/hierarchical_plan.h"
 #include <algorithm>
 #include <iostream>
 #include <limits>

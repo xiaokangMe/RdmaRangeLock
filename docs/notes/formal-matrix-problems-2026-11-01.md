@@ -71,7 +71,7 @@
 
 ### 2.1 `unlock_all` 每次事务结束都拿全部 16 片锁
 
-`src/lock/lock_manager.cpp:111`
+`src/concurrency_control/lock_manager/lock_manager.cpp:111`
 
 ```cpp
 RC LockManager::unlock_all(txnid_t txn_id) {

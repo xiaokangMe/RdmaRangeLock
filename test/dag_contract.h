@@ -1,6 +1,6 @@
 #pragma once
-#include "../src/txn/dag_hierarchy.h"
-#include "lock/object_lock_manager.h"
+#include "../src/concurrency_control/hierarchy/dag_hierarchy.h"
+#include "concurrency_control/lock_manager/object_lock_manager.h"
 namespace dag_contract {
 using namespace rrl;
 inline void require(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}

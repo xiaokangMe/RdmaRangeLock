@@ -1,9 +1,9 @@
-#include "index/btree.h"
-#include "lock/hierarchy_lock_table.h"
-#include "lock/object_lock_manager.h"
+#include "storage/index/btree.h"
+#include "concurrency_control/lock_manager/hierarchy_lock_table.h"
+#include "concurrency_control/lock_manager/object_lock_manager.h"
 #include "txn/policy_workload.h"
 #include "txn/record_workload.h"
-#include "../src/txn/leaf_hierarchy.h"
+#include "../src/concurrency_control/hierarchy/leaf_hierarchy.h"
 #include <algorithm>
 #include <iostream>
 #include <limits>
@@ -91,7 +91,7 @@ static void compact_leaf_conflict() {
 // protection, so a scan's leaf S fences every append in that leaf.
 static void compact_leaf_equivalence() {
     WorkloadConfig config;
-    config.kind=WorkloadKind::YcsbE;
+    config.kind=WorkloadKind::YcsbESkew;
     config.key_count=128;config.transaction_count=64;config.operations_per_transaction=5;
     config.range_length=8;config.threads=1;config.zipf_theta=0;config.deneva_ycsb_insert=true;
     const auto trace=WorkloadTrace::generate(config);

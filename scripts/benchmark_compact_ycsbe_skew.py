@@ -50,13 +50,13 @@ CONFIG = {
 SOURCE_FILES = [
     "CMakeLists.txt",
     "benchmarks/workload_runner.cpp",
-    "include/lock/record_lock_table.h",
-    "include/lock/classic_lock_table.h",
-    "include/lock/hierarchy_lock_table.h",
+    "include/concurrency_control/lock_manager/record_lock_table.h",
+    "include/concurrency_control/lock_manager/classic_lock_table.h",
+    "include/concurrency_control/lock_manager/hierarchy_lock_table.h",
     "include/txn/policy_workload.h",
     "include/txn/record_workload.h",
     "src/txn/record_workload.cpp",
-    "src/txn/compact_hierarchy_plan.h",
+    "src/concurrency_control/hierarchy/compact_hierarchy_plan.h",
     "scripts/benchmark_compact_ycsbe_skew.py",
 ]
 ERROR_FIELDS = ("index_errors", "lock_errors", "lock_release_failures", "failed_transactions")

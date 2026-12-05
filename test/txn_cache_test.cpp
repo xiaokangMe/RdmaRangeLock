@@ -1,4 +1,4 @@
-#include "lock/txn_lock_cache.h"
+#include "concurrency_control/lock_manager/txn_lock_cache.h"
 
 #include <cstdint>
 #include <iostream>

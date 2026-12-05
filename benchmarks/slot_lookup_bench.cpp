@@ -1,5 +1,5 @@
 // Measures one complete snapshot lookup: build + all conflicts + exact owner.
-#include "lock/slot_index.h"
+#include "concurrency_control/lock_manager/slot_index.h"
 #include <chrono>
 #include <iostream>
 #include <random>

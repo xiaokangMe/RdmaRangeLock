@@ -1,4 +1,4 @@
-#include "lock/wait_policy.h"
+#include "concurrency_control/lock_manager/wait_policy.h"
 #include "common/config_parse.h"
 #include <iostream>
 int main(int argc,char** argv) {

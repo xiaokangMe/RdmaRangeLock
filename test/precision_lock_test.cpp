@@ -1,5 +1,5 @@
 #include "precision_contract.h"
-#include "../src/txn/precision_plan.h"
+#include "../src/concurrency_control/precision/precision_plan.h"
 #include <atomic>
 #include <iostream>
 #include <thread>

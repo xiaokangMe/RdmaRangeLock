@@ -13,8 +13,8 @@
 
 ### C-1 `LockManager` 一把全局锁 + O(n) 全表扫描，多线程维度失效
 
-- 位置：`include/lock/lock_manager.h:43`（`mutable std::mutex mutex_`）、
-  `src/lock/lock_manager.cpp` 中 `lock()` / `unlock()` 对 `std::vector<RangeLock>` 的线性遍历
+- 位置：`include/concurrency_control/lock_manager/lock_manager.h:43`（`mutable std::mutex mutex_`）、
+  `src/concurrency_control/lock_manager/lock_manager.cpp` 中 `lock()` / `unlock()` 对 `std::vector<RangeLock>` 的线性遍历
 - 现象：每次加锁都要持同一把互斥量、并线性扫描当前全部持锁记录。事务持锁越多，临界区越长，
   线程数上去是二次方退化。
 - 证据（ycsb-e, range=8, t1→t32，committed txn/s）：
@@ -36,8 +36,8 @@
 
 ### C-2 `BTreeLatch` 的根锁让无锁基线也不扩展
 
-- 位置：`include/index/btree.h`（`mutable std::shared_mutex root_guard_`、
-  `mutable std::mutex writer_guard_`）、`src/index/v2_btree_latch.cpp`
+- 位置：`include/storage/index/btree.h`（`mutable std::shared_mutex root_guard_`、
+  `mutable std::mutex writer_guard_`）、`src/storage/index/v2_btree_latch.cpp`
 - 现象：`none`（完全不取事务锁）从 t1 到 t32 也大幅下降。
 - 证据：YCSB-A 243,298 → 42,766（5.7×）；YCSB-E 176,310 → 68,343（2.6×）；
   TPC-C payment 550,999 → 176,159（3.1×）。
@@ -60,8 +60,8 @@
 
 ### C-4 远程锁表每片 64 槽，容量上限被当成冲突统计
 
-- 位置：`include/lock/remote_lock_manager.h`（`kRemoteLockShards = 16`、
-  `kRemoteLockSlotsPerShard = 64`）、`src/lock/remote_lock_manager.cpp` 的 `lock()`
+- 位置：`include/concurrency_control/lock_manager/remote_lock_manager.h`（`kRemoteLockShards = 16`、
+  `kRemoteLockSlotsPerShard = 64`）、`src/concurrency_control/lock_manager/remote_lock_manager.cpp` 的 `lock()`
   中 `if (table.size() == kRemoteLockSlotsPerShard) return Abort;`
 - 现象：分片按 `key / bucket_width % 16` 映射，一次范围扫描锁的是连续 key，天然挤在相邻分片。
 - 证据（跨主机，单线程、单客户端，`lock_conflicts` 恒为 0）：
@@ -109,7 +109,7 @@
 
 ### C-7 no-wait 的 `Abort` 把"冲突"与"容量不足"混成一个返回值
 
-- 位置：`src/lock/lock_manager.cpp`（冲突即 `return Abort`）、`include/common/types.h`
+- 位置：`src/concurrency_control/lock_manager/lock_manager.cpp`（冲突即 `return Abort`）、`include/common/types.h`
   里定义了 `WAIT` / `WAIT_REM` 但从未返回
 - 证据：YCSB-A t32，record-2pl attempted 35,388 / committed 3,740（89.5% 中止）；
   hierarchical attempted 40,498 / committed 421（99.0% 中止）。

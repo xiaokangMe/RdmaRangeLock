@@ -72,8 +72,8 @@ tpcc-payment、tpcc-new-order 全部跑不到。
 
 ### B-3 跨主机 RDMA 被锁表容量打满，中止与真实冲突无关
 
-位置：`include/lock/remote_lock_manager.h`（`kRemoteLockSlotsPerShard = 64`）、
-`src/lock/remote_lock_manager.cpp:lock()` 中 `if (table.size() == kRemoteLockSlotsPerShard) return Abort;`
+位置：`include/concurrency_control/lock_manager/remote_lock_manager.h`（`kRemoteLockSlotsPerShard = 64`）、
+`src/concurrency_control/lock_manager/remote_lock_manager.cpp:lock()` 中 `if (table.size() == kRemoteLockSlotsPerShard) return Abort;`
 
 诊断方法：固定单线程、单客户端（此时不存在真实锁竞争），只改 range 长度。
 同一 trace（seed=8，100 txn，10 ops，keys=10000，zipf=0.99）：
@@ -125,7 +125,7 @@ ycsb-e，range=8，run 1，`throughput_committed_txn_s`：
 | hierarchical b256 | 142,412 | 77,859 | 71,254 | 55,769 | 14,964 | 8,354 | 17× 下降 |
 
 所有协议都是**线程越多越慢**，且带锁协议比无锁基线掉得狠得多。根因是
-`LockManager` 只有一把全局 `mutex_`（`include/lock/lock_manager.h:43`），
+`LockManager` 只有一把全局 `mutex_`（`include/concurrency_control/lock_manager/lock_manager.h:43`），
 且每次加锁对 `std::vector<RangeLock>` 做 O(n) 全表扫描——事务持锁越多，临界区越长，
 线程数一上去就是二次方退化。锁越多（gap-lock > next-key > record-2pl）掉得越明显，
 正好与实测顺序一致。

@@ -17,7 +17,7 @@ tables = {
 }
 
 def run(cc, policy, backend, extra=()):
-    cmd = [runner, '--workload', 'ycsb-e', '--index', 'v2', '--cc', cc,
+    cmd = [runner, '--workload', 'ycsb-e-skew', '--index', 'v2', '--cc', cc,
            '--keys', '128', '--txns', '128', '--ops', '10', '--range', '16',
            '--zipf', '0', '--seed', '7', '--threads', '1',
            '--wait-policy', policy, '--execution-mode', 'threads',
@@ -55,7 +55,7 @@ for cc in tables:
 with tempfile.TemporaryDirectory() as d:
     config = Path(d) / 'config.json'
     config.write_text(json.dumps({'ycsb_insert_behavior': 'legacy-upsert'}))
-    p = subprocess.run([runner, '--config', str(config), '--workload', 'ycsb-e',
+    p = subprocess.run([runner, '--config', str(config), '--workload', 'ycsb-e-skew',
                         '--keys', '128', '--txns', '128', '--format', 'csv'],
                        capture_output=True, text=True, timeout=20)
     assert p.returncode == 0, p.stderr

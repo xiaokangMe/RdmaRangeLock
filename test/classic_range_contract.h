@@ -1,5 +1,5 @@
 #pragma once
-#include "../src/txn/key_range_plan.h"
+#include "../src/concurrency_control/key_range/key_range_plan.h"
 #include <stdexcept>
 namespace classic_contract {
 using namespace rrl;

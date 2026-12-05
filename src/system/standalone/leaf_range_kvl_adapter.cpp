@@ -1,0 +1,300 @@
+#include "concurrency_control/leaf_range_kvl/leaf_range_kvl.h"
+#include "workload/workload.h"
+#include "system/standalone/kvl_adapter.h"
+#include "txn/policy_workload.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <exception>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+using namespace rrl::leaf;
+using rrl::txnid_t;
+using Clock = std::chrono::steady_clock;
+
+struct Config {
+    std::uint64_t keys = 2097152, trace_txns = 5000, ops = 1, width = 100, seed = 8;
+    unsigned threads = 32, order = 128, max_attempts = 1000, wait_timeout_ms = 100;
+    double theta = 0.99, warmup = 10, duration = 10;
+    std::string isolation = "read-committed";
+    std::string wait_policy = "no-wait";
+};
+
+struct Op {
+    bool insert;
+    std::uint64_t key, end, value;
+};
+using Trace = std::vector<std::vector<Op>>;
+
+Trace convert_trace(const rrl::WorkloadTrace& source) {
+    Trace trace;
+    trace.reserve(source.transactions().size());
+    for (const auto& transaction : source.transactions()) {
+        auto& operations = trace.emplace_back();
+        operations.reserve(transaction.operations.size());
+        for (const auto& operation : transaction.operations) {
+            operations.push_back({
+                operation.kind == rrl::OperationKind::Insert,
+                operation.key,
+                operation.end_key,
+                operation.value,
+            });
+        }
+    }
+    return trace;
+}
+
+
+struct Stats {
+    std::uint64_t commits = 0, late_commits = 0, attempts = 0;
+    std::uint64_t conflicts = 0, exhausted = 0, unfinished = 0, errors = 0;
+    std::uint64_t wound_aborts = 0;
+    std::uint64_t scans = 0, inserts = 0, late_inserts = 0, rows = 0, checksum = 0;
+    double elapsed = 0, drain = 0;
+    Stats& operator+=(const Stats& x) {
+#define SUM(f) f += x.f
+        SUM(commits); SUM(late_commits); SUM(attempts); SUM(conflicts); SUM(exhausted);
+        SUM(unfinished); SUM(errors); SUM(wound_aborts);
+        SUM(scans); SUM(inserts); SUM(late_inserts);
+        SUM(rows); SUM(checksum);
+#undef SUM
+        return *this;
+    }
+};
+
+Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
+          std::atomic<std::uint64_t>& rid) {
+    std::atomic<unsigned> ready{0};
+    std::atomic<bool> go{false};
+    Clock::time_point deadline;
+    std::vector<Stats> local(c.threads);
+    std::vector<std::thread> workers;
+    std::vector<std::exception_ptr> exceptions(c.threads);
+    // Stable logical transaction ages: retries of the same trace transaction
+    // keep the original age, so wait-die/wound-wait do not make a retried
+    // transaction younger on every attempt.
+    std::vector<txnid_t> age_order(trace.size());
+    for (std::size_t i = 0; i < age_order.size(); ++i) age_order[i] = i;
+    std::mt19937_64 age_rng(0x5eed5eed);
+    std::shuffle(age_order.begin(), age_order.end(), age_rng);
+    std::vector<txnid_t> ages(trace.size());
+    for (std::size_t i = 0; i < ages.size(); ++i) ages[i] = (1ull << 32) + age_order[i];
+    for (unsigned id = 0; id < c.threads; ++id)
+        workers.emplace_back([&, id] {
+            ++ready;
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            try {
+                auto& s = local[id];
+                std::size_t pos = id;
+                std::vector<Entry> scan_rows;
+                while (Clock::now() < deadline) {
+                    const auto& ops = trace[pos];
+                    const auto rid_base = rid.fetch_add(ops.size(), std::memory_order_relaxed);
+                    bool done = false;
+                    for (unsigned attempt = 0; attempt < c.max_attempts; ++attempt) {
+                        if (Clock::now() >= deadline) {
+                            ++s.unfinished;
+                            done = true;
+                            break;
+                        }
+                        auto tx = index.begin(ages[pos]);
+                        ++s.attempts;
+                        Status status = Status::Ok;
+                        bool expired = false;
+                        std::uint64_t scans = 0, inserts = 0, rows = 0, checksum = 0;
+                        for (std::size_t j = 0; j < ops.size(); ++j) {
+                            if (Clock::now() >= deadline) {
+                                expired = true;
+                                break;
+                            }
+                            const auto& op = ops[j];
+                            if (op.insert) {
+                                status = index.insert(*tx, {op.key, rid_base + j, op.value});
+                                if (status == Status::Ok) ++inserts;
+                            } else {
+                                status = index.scan(*tx, op.key, op.end, scan_rows);
+                                if (status == Status::Ok) {
+                                    ++scans;
+                                    rows += scan_rows.size();
+                                    for (const auto& entry : scan_rows)
+                                        checksum += entry.value + entry.key + entry.rid;
+                                }
+                                if (Clock::now() >= deadline) expired = true;
+                            }
+                            if (status == Status::Ok && index.wounded(*tx)) {
+                                ++s.wound_aborts;
+                                status = Status::Conflict;
+                            }
+                            if (status != Status::Ok || expired) break;
+                        }
+                        if (status == Status::Ok && !expired && Clock::now() < deadline) {
+                            const auto committed = index.commit(*tx);
+                            if (committed == Status::Conflict) {
+                                ++s.conflicts;
+                                if (Clock::now() >= deadline) {
+                                    ++s.unfinished;
+                                    done = true;
+                                    break;
+                                }
+                                std::this_thread::yield();
+                                continue;
+                            }
+                            if (committed != Status::Ok)
+                                throw std::runtime_error("commit failed");
+                            if (Clock::now() < deadline) {
+                                ++s.commits;
+                                s.scans += scans;
+                                s.inserts += inserts;
+                                s.rows += rows;
+                                s.checksum += checksum;
+                            } else {
+                                ++s.late_commits;
+                                s.late_inserts += inserts;
+                            }
+                            done = true;
+                            break;
+                        }
+                        if (index.abort(*tx) != Status::Ok)
+                            throw std::runtime_error("abort failed");
+                        if (status == Status::Conflict) ++s.conflicts;
+                        else if (status != Status::Ok) {
+                            ++s.errors;
+                            throw std::runtime_error("unexpected operation status " +
+                                                     std::to_string(int(status)));
+                        }
+                        if (expired || Clock::now() >= deadline) {
+                            ++s.unfinished;
+                            done = true;
+                            break;
+                        }
+                        std::this_thread::yield();
+                    }
+                    if (!done) ++s.exhausted;
+                    pos += c.threads;
+                    if (pos >= trace.size()) pos = id;
+                }
+            } catch (...) {
+                exceptions[id] = std::current_exception();
+            }
+        });
+    while (ready.load() != c.threads) std::this_thread::yield();
+    const auto begin = Clock::now();
+    deadline = begin + std::chrono::duration_cast<Clock::duration>(
+                           std::chrono::duration<double>(seconds));
+    go.store(true, std::memory_order_release);
+    for (auto& thread : workers) thread.join();
+    const auto end = Clock::now();
+    for (auto& error : exceptions)
+        if (error) std::rethrow_exception(error);
+    Stats total;
+    for (const auto& s : local) total += s;
+    total.elapsed = seconds;
+    total.drain = std::max(0., std::chrono::duration<double>(end - deadline).count());
+    return total;
+}
+
+void stats_json(const Stats& s) {
+    std::cout << "{\"commits\":" << s.commits << ",\"tps\":" << s.commits / s.elapsed
+              << ",\"late_commits\":" << s.late_commits << ",\"attempts\":" << s.attempts
+              << ",\"conflicts\":" << s.conflicts << ",\"wound_aborts\":" << s.wound_aborts
+              << ",\"exhausted\":" << s.exhausted
+              << ",\"unfinished\":" << s.unfinished << ",\"errors\":" << s.errors
+              << ",\"committed_scans\":" << s.scans << ",\"committed_inserts\":" << s.inserts
+              << ",\"late_inserts\":" << s.late_inserts
+              << ",\"committed_scan_rows\":" << s.rows << ",\"checksum\":" << s.checksum
+              << ",\"window_s\":" << s.elapsed << ",\"drain_s\":" << s.drain << "}";
+}
+
+int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
+                                       const rrl::WorkloadConfig& workload,
+                                       const rrl::PolicyRunConfig& policy,
+                                       std::size_t order) try {
+    Config c;
+    c.keys = workload.key_count;
+    c.trace_txns = workload.transaction_count;
+    c.ops = 1;
+    c.width = workload.range_length;
+    c.seed = workload.seed;
+    c.threads = static_cast<unsigned>(workload.threads);
+    c.order = static_cast<unsigned>(order);
+    c.max_attempts = static_cast<unsigned>(policy.max_attempts);
+    c.wait_timeout_ms = static_cast<unsigned>(policy.wait_timeout_ms);
+    c.theta = workload.zipf_theta;
+    c.warmup = static_cast<double>(policy.warmup_seconds);
+    c.duration = static_cast<double>(workload.duration_seconds);
+    if (c.duration <= 0) throw std::invalid_argument("leaf-range KVL requires --duration");
+    c.isolation = "strict-2pl";
+    c.wait_policy = policy.wait_policy == rrl::WaitPolicy::WaitDie ? "wait-die" :
+                    policy.wait_policy == rrl::WaitPolicy::WoundWait ? "wound-wait" : "no-wait";
+    auto trace = convert_trace(shared_trace);
+    std::uint64_t trace_inserts = 0;
+    for (const auto& tx : trace)
+        for (const auto& op : tx) trace_inserts += op.insert;
+    const auto isolation = Isolation::Strict2PL;
+    const auto wait_policy = policy.wait_policy == rrl::WaitPolicy::WaitDie ? WaitPolicy::WaitDie :
+        policy.wait_policy == rrl::WaitPolicy::WoundWait ? WaitPolicy::WoundWait : WaitPolicy::NoWait;
+    Index index(c.order, isolation, wait_policy,
+                std::chrono::milliseconds(c.wait_timeout_ms));
+    const auto load_start = Clock::now();
+    for (std::uint64_t first = 0; first < c.keys; first += 4096) {
+        auto tx = index.begin();
+        for (auto rank = first; rank < std::min(c.keys, first + 4096); ++rank)
+            if (index.insert(*tx, {rrl::workload_seed_key(shared_trace.config(), rank),
+                                   rank + 1, rank}) != Status::Ok)
+                throw std::runtime_error("initial load failed");
+        if (index.commit(*tx) != Status::Ok)
+            throw std::runtime_error("load commit failed");
+    }
+    const auto load_s = std::chrono::duration<double>(Clock::now() - load_start).count();
+    if (!index.validate() || index.size() != c.keys)
+        throw std::runtime_error("initial validation failed");
+    std::atomic<std::uint64_t> rid{c.keys + 1};
+    auto warm = run(index, trace, c, c.warmup, rid);
+    const auto warm_size = index.size();
+    if (!index.validate() || warm_size != c.keys + warm.inserts + warm.late_inserts ||
+        index.metrics().live_leaf_locks != 0)
+        throw std::runtime_error("warmup validation/accounting failed");
+    auto before = index.metrics();
+    auto measure = run(index, trace, c, c.duration, rid);
+    const auto final_size = index.size();
+    auto after = index.metrics();
+    if (!index.validate() || final_size != warm_size + measure.inserts + measure.late_inserts ||
+        after.live_leaf_locks != 0)
+        throw std::runtime_error("measurement validation/accounting failed");
+    std::cout << std::setprecision(12)
+              << "{\"algorithm\":\"leaf-range-kvl\",\"isolation\":\"strict-2pl\""
+              << ",\"wait_policy\":\"" << c.wait_policy << "\",\"theta\":" << c.theta
+              << ",\"keys\":" << c.keys << ",\"threads\":" << c.threads
+              << ",\"trace_txns\":" << c.trace_txns << ",\"ops_per_txn\":1"
+              << ",\"range_length\":" << c.width << ",\"seed\":" << c.seed
+              << ",\"order\":" << c.order << ",\"trace_inserts\":" << trace_inserts
+              << ",\"trace_operations\":" << c.trace_txns << ",\"load_s\":" << load_s
+              << ",\"after_warmup_size\":" << warm_size << ",\"final_size\":" << final_size
+              << ",\"height\":" << index.height() << ",\"valid\":true,\"warmup\":";
+    stats_json(warm);
+    std::cout << ",\"measurement\":";
+    stats_json(measure);
+    std::cout << ",\"metrics\":{\"leaf_s_acquires\":"
+              << after.leaf_s_acquires - before.leaf_s_acquires
+              << ",\"leaf_x_acquires\":" << after.leaf_x_acquires - before.leaf_x_acquires
+              << ",\"leaf_conflicts\":" << after.leaf_conflicts - before.leaf_conflicts
+              << ",\"key_acquires\":" << after.key_acquires - before.key_acquires
+              << ",\"key_conflicts\":" << after.key_conflicts - before.key_conflicts
+              << ",\"key_waits\":" << after.key_waits - before.key_waits
+              << ",\"wounds\":" << after.wounds - before.wounds
+              << ",\"validation_aborts\":" << after.validation_aborts - before.validation_aborts
+              << ",\"splits\":" << after.splits - before.splits << "}}\n";
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << "ERROR: " << error.what() << "\n";
+    return 1;
+}

@@ -15,8 +15,8 @@
 
 ## 与实现的对应
 
-- 反例演示：`src/lock/v3_record_2pl.cpp`（只有记录锁，可复现幻读）
-- 正例演示：`src/lock/v5_next_key_lock.cpp`
+- 反例演示：`src/concurrency_control/lock_manager/v3_record_2pl.cpp`（只有记录锁，可复现幻读）
+- 正例演示：`src/concurrency_control/lock_manager/v5_next_key_lock.cpp`
 - 测试用例：`test/phantom_*.cpp`
 
 ## 待补充

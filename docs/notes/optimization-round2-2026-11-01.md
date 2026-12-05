@@ -51,7 +51,7 @@
 之后每次释放都要遍历一批"其实已经没有自己的锁"的分片，白付 gate 往返。
 
 ### 改动
-- 事务缓存抽成 `include/lock/txn_lock_cache.h`（`TxnLockCache`），可按 txn_id 分片，
+- 事务缓存抽成 `include/concurrency_control/lock_manager/txn_lock_cache.h`（`TxnLockCache`），可按 txn_id 分片，
   并提供 `refresh_shards()`：从**剩余持有的锁**重算分片集，空了就整条删掉。
 - `release()` 在单条释放成功后调用 `refresh_shards`；`unlock_all` 直接 `drop`。
 - 该类的全部语义可脱离 RDMA 单测（见下）。

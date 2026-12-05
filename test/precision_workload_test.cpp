@@ -1,6 +1,6 @@
 #include "txn/shared_dataset.h"
-#include "index/griffin.h"
-#include "lock/native_policy.h"
+#include "concurrency_control/griffin/griffin.h"
+#include "concurrency_control/lock_manager/native_policy.h"
 #include <atomic>
 #include <thread>
 #include <iostream>

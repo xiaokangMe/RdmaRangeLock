@@ -1,7 +1,7 @@
-#include "index/rdma_btree.h"
-#include "lock/remote_lock_manager.h"
-#include "lock/wait_policy.h"
-#include "../src/txn/key_range_plan.h"
+#include "storage/index/rdma_btree.h"
+#include "concurrency_control/lock_manager/remote_lock_manager.h"
+#include "concurrency_control/lock_manager/wait_policy.h"
+#include "../src/concurrency_control/key_range/key_range_plan.h"
 #include <chrono>
 #include <cstdlib>
 #include <future>

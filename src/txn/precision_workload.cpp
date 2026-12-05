@@ -1,7 +1,7 @@
 #include "txn/record_workload.h"
 #include "txn/retry_backoff.h"
-#include "lock/record_lock_table.h"
-#include "compact_precision_plan.h"
+#include "concurrency_control/lock_manager/record_lock_table.h"
+#include "../concurrency_control/precision/compact_precision_plan.h"
 #include "txn/coroutine.h"
 #include <atomic>
 #include <condition_variable>

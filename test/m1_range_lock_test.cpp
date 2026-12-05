@@ -1,4 +1,4 @@
-#include "lock/lock_manager.h"
+#include "concurrency_control/lock_manager/lock_manager.h"
 
 #include <cassert>
 #include <iostream>

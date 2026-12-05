@@ -1,6 +1,6 @@
 #include "dag_contract.h"
 #include "txn/shared_dataset.h"
-#include "../src/txn/leaf_hierarchy.h"
+#include "../src/concurrency_control/hierarchy/leaf_hierarchy.h"
 #include <cstdlib>
 #include <iostream>
 using namespace rrl;

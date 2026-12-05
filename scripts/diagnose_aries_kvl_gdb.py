@@ -10,10 +10,10 @@ import time
 root = Path(__file__).resolve().parents[1]
 out = root / "reports" / "aries-kvl-contention-20261118"
 out.mkdir(exist_ok=True)
-binary = root / "build-aries-release/rrl_aries_kvl_runner"
+binary = root / "build/rrl_workload_runner"
 cmd = ["gdb", "-q", "-batch", "-ex", "set pagination off", "-ex", "set confirm off",
        "-ex", "run", "-ex", "thread apply all bt 12", "-ex", "detach", "--args", str(binary),
-       "--threads", "32", "--theta", "0", "--warmup", "1", "--duration", "8"]
+       "--cc", "aries-kvl", "--workload", "ycsb-e", "--keys", "2097152", "--txns", "5000", "--range", "100", "--threads", "32", "--zipf", "0", "--warmup", "1", "--duration", "8"]
 (out / "gdb-command.json").write_text(json.dumps(cmd, indent=2)+"\n")
 log = out / "gdb-live-stack.log"
 with log.open("w") as stream:

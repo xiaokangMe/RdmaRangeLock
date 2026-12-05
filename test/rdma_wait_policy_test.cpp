@@ -1,5 +1,5 @@
-#include "lock/wait_policy.h"
-#include "lock/remote_lock_manager.h"
+#include "concurrency_control/lock_manager/wait_policy.h"
+#include "concurrency_control/lock_manager/remote_lock_manager.h"
 #include <cstdlib>
 #include <future>
 #include <iostream>

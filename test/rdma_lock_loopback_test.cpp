@@ -5,7 +5,7 @@
 // point is to cover the paths that only exist at runtime: gate acquisition and
 // retry, cache bookkeeping across lock/unlock, and the failure snapshot.
 
-#include "lock/remote_lock_manager.h"
+#include "concurrency_control/lock_manager/remote_lock_manager.h"
 #include "locking_paper_contract.h"
 #include "classic_range_contract.h"
 #include "full_mgl_contract.h"

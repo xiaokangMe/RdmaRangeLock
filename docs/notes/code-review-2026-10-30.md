@@ -10,7 +10,7 @@
 
 ### P0-1 gate 无租约，客户端异常退出即永久封锁锁表
 
-- 位置：`src/lock/remote_lock_manager.cpp:34`（`enter_gate`）、`:87`、`:129`、`:149`
+- 位置：`src/concurrency_control/lock_manager/remote_lock_manager.cpp:34`（`enter_gate`）、`:87`、`:129`、`:149`
 - 现象：`gate` 靠 `RDMA CAS(0 → owner_token)` 抢占，释放靠 `leave_gate()` 无条件写 0。客户端在持门期间崩溃（段错误、被 kill、网络断），gate 永远停在非 0 值。
 - 影响：此后**所有** `lock` 调用在 `enter_gate()` 处失败并返回 `Abort`，表现为"实验能跑完、但 100% 中止"。这类失败不会报错，只会让统计数字静默变坏，比崩溃更危险。
 - 现状：`docs/notes/rdma-v5-v6.md` 已承认需要 lease / 故障恢复，但代码里没有任何超时或 owner 校验。
@@ -25,7 +25,7 @@
 
 ### P1-3 `get_lock_count` 不抢 gate，读到撕裂快照
 
-- 位置：`src/lock/remote_lock_manager.cpp:164-175`
+- 位置：`src/concurrency_control/lock_manager/remote_lock_manager.cpp:164-175`
 - 现象：其它三个方法都先 `enter_gate()`，只有 `get_lock_count` 直接 `load_slots`，与别的客户端的写入并发。
 - 影响：返回值可能既不是加锁前也不是加锁后的状态。作为统计指标（锁数量是 v4/v5/v6 的核心对比维度之一）不可信。
 - 备注：该问题目前被调用方的写法部分掩盖（v5/v6 里只在 `unlock_all` 前后调用），但一旦拿它做锁数量统计就会出错。
@@ -46,7 +46,7 @@
 
 ### P1-5 `unlock` 匹配不比较 `kind`
 
-- 位置：`src/lock/lock_manager.cpp:36-45`
+- 位置：`src/concurrency_control/lock_manager/lock_manager.cpp:36-45`
 - 现象：`lock` 的幂等/升级分支比较了 `held.kind == kind`（`:24`），`unlock` 的 `remove_if` 却只比区间，不比 kind。
 - 影响：同一事务对同一区间先后持有 `Record` 与 `Gap` 两把锁时，`unlock` 会把两把一起删掉，破坏"只解自己那一把"的语义。v4 的 gap-lock 路径对同一区间既加 `Gap` 又加 `Record`，是潜在触发点。
 - 建议方向：`unlock` 增加 kind 参数或在 `remove_if` 里带上 kind 比对；接口变更按 CONSTRAINTS 第二条单独提交。
@@ -57,7 +57,7 @@
 
 ### P0-6 每次加锁整表 64KB 单边读
 
-- 位置：`src/lock/remote_lock_manager.cpp:89`、`:131`、`:151`（三处 `load_slots`）
+- 位置：`src/concurrency_control/lock_manager/remote_lock_manager.cpp:89`、`:131`、`:151`（三处 `load_slots`）
 - 现象：`load_slots` 固定读 `kRemoteLockSlots(1024) × 64B = 64 KiB`，无论表里实际有几把锁、无论要判的是不是点查。
 - 影响：`experiments/results/rdma_v5_v6_smoke.txt` 里 v5 一次 smoke 有 12889 次 acquire，仅此一项就是 **≈ 805 MiB** 的单边流量；再加每事务一次 `unlock_all` 的全表读，实际翻倍。
 - 数据佐证：同一 workload、同一 index 下，`rdma-next-key` 435.8 txn/s，本地 `next-key` 6536.7 txn/s，掉一个数量级，与"每次锁操作搬 64KB"的模型吻合。
@@ -72,7 +72,7 @@
 
 ### P0-8 进程级 `io_mutex_` 把所有线程串成单线程
 
-- 位置：`include/lock/remote_lock_manager.h:64`，使用点 `src/lock/remote_lock_manager.cpp:84`、`:128`、`:148`、`:165`
+- 位置：`include/concurrency_control/lock_manager/remote_lock_manager.h:64`，使用点 `src/concurrency_control/lock_manager/remote_lock_manager.cpp:84`、`:128`、`:148`、`:165`
 - 现象：`RemoteLockManager` 只有一条 `RdmaConnection`（单 QP），每个方法进来先拿 `io_mutex_`。
 - 影响：`--threads 4` 在 RDMA 路径上实际退化成 1 线程串行。这意味着 **RDMA 版的吞吐数字不能与本地多线程版本直接横比**，两者的并发模型根本不同；现有 `rdma_v5_v6_smoke.txt` 与 `v5_next_key_smoke.csv` 并排放是会误导结论的。
 - 建议方向：要么明确标注"RDMA 基线为单 QP 串行，仅验证语义"，要么做 per-thread QP / 多连接池。这一条不修，v5/v6 的 RDMA 性能结论不能进文章。
@@ -86,7 +86,7 @@
 
 ### P2-10 `region_image_` 是死成员
 
-- 位置：`include/lock/remote_lock_manager.h:66`，唯一使用 `src/lock/remote_lock_manager.cpp:25`
+- 位置：`include/concurrency_control/lock_manager/remote_lock_manager.h:66`，唯一使用 `src/concurrency_control/lock_manager/remote_lock_manager.cpp:25`
 - 现象：`connect()` 里 `region_image_.resize(sizeof(RemoteLockRegion))`（约 64KB），之后从未读写。
 - 影响：白占 64KB 且误导读者以为有本地影子副本。
 - 建议方向：删除，或真的用起来做影子表。
@@ -118,7 +118,7 @@
 
 ### P1-14 no-wait `Abort` 与 2PL 的阻塞语义不等价，但被当成同一件事比较
 
-- 位置：`src/lock/lock_manager.cpp:20-26`（冲突即返回 `Abort`，无 `WAIT`）
+- 位置：`src/concurrency_control/lock_manager/lock_manager.cpp:20-26`（冲突即返回 `Abort`，无 `WAIT`）
 - 现象：`RC` 里定义了 `WAIT` / `WAIT_REM`，但锁管理器从不返回，冲突一律 `Abort`。
 - 影响：v3/v4 的 641/636 次 abort 中，很大一部分在真实 2PL 里是"短暂阻塞后成功"，不是中止。用它论证"gap lock 阻塞率高"会把阻塞误记成中止，结论方向可能反了。
 - 建议方向：至少在各版本说明里写清"本实现为 no-wait，abort 率不等于阻塞率"；若要论证阻塞，需要补等待队列。

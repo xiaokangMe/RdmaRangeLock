@@ -1,6 +1,6 @@
-#include "../src/txn/compact_precision_plan.h"
-#include "../src/txn/precision_plan.h"
-#include "lock/record_lock_table.h"
+#include "../src/concurrency_control/precision/compact_precision_plan.h"
+#include "../src/concurrency_control/precision/precision_plan.h"
+#include "concurrency_control/lock_manager/record_lock_table.h"
 #include "txn/record_workload.h"
 #include <atomic>
 #include <iostream>

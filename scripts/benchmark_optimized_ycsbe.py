@@ -27,12 +27,12 @@ def main():
     runner = (root / config['runner']).resolve()
     out = root / 'reports' / ('optimized-ycsbe-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
     out.mkdir(parents=True, exist_ok=False)
-    files = ['CMakeLists.txt', 'benchmarks/workload_runner.cpp', 'include/index/btree.h',
+    files = ['CMakeLists.txt', 'benchmarks/workload_runner.cpp', 'include/storage/index/btree.h',
              'include/txn/retry_backoff.h', 'include/txn/policy_workload.h',
-             'include/lock/record_lock_table.h', 'include/lock/classic_lock_table.h',
-             'include/lock/hierarchy_lock_table.h', 'src/txn/record_workload.cpp',
-             'src/txn/key_range_plan.h', 'src/txn/compact_hierarchy_plan.h',
-             'src/txn/compact_exact_plan.h', 'src/index/v2_btree_latch.cpp',
+             'include/concurrency_control/lock_manager/record_lock_table.h', 'include/concurrency_control/lock_manager/classic_lock_table.h',
+             'include/concurrency_control/lock_manager/hierarchy_lock_table.h', 'src/txn/record_workload.cpp',
+             'src/concurrency_control/key_range/key_range_plan.h', 'src/concurrency_control/hierarchy/compact_hierarchy_plan.h',
+             'src/concurrency_control/key_range/compact_exact_plan.h', 'src/storage/index/v2_btree_latch.cpp',
              'scripts/benchmark_optimized_ycsbe.py']
     meta = {'config': config, 'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
             'affinity': sorted(os.sched_getaffinity(0)), 'trials_per_case': 1,

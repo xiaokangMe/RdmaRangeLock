@@ -1,4 +1,4 @@
-#include "index/griffin.h"
+#include "concurrency_control/griffin/griffin.h"
 #include <atomic>
 #include <chrono>
 #include <future>

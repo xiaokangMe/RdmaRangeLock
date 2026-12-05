@@ -92,4 +92,4 @@ next-key 在 range=128 时是 1 235 把，hierarchical 是 22 把——**同一�
 
 ## 与实现的对应
 
-全部六个版本：`src/index/` + `src/lock/`，数据见 `experiments/results/`，图见 `figures/final/`。
+全部六个版本：`src/storage/index/` + `src/concurrency_control/lock_manager/`，数据见 `experiments/results/`，图见 `figures/final/`。

@@ -1,5 +1,5 @@
 #pragma once
-#include "../src/txn/hierarchical_plan.h"
+#include "../src/concurrency_control/hierarchy/hierarchical_plan.h"
 #include <cstdlib>
 #include <iostream>
 #include <limits>

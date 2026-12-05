@@ -1,5 +1,5 @@
-#include "index/rdma_btree.h"
-#include "../src/index/rdma_btree_core.h"
+#include "storage/index/rdma_btree.h"
+#include "../src/storage/index/rdma_btree_core.h"
 #include <iostream>
 #include <map>
 #include <random>

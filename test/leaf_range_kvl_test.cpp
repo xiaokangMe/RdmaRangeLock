@@ -84,6 +84,36 @@ void strict_2pl_upgrade() {
     require(index.validate(), "strict2pl upgrade validate");
 }
 
+// Deneva double mode: the leaf lock is brief under ReadCommitted, so the
+// per-row X held by the writer is what blocks a scan of that row; a scan of a
+// disjoint range in the same index still proceeds.
+void double_row_conflict() {
+    Index index(8, Isolation::ReadCommitted, WaitPolicy::NoWait,
+                std::chrono::milliseconds(100), Granularity::Double);
+    auto load = index.begin();
+    for (idx_key_t key = 0; key < 32; ++key)
+        require(index.insert(*load, {key, key + 1, key}) == Status::Ok, "double load");
+    require(index.commit(*load) == Status::Ok, "double load commit");
+
+    auto writer = index.begin();
+    require(index.insert(*writer, {17, 9001, 7}) == Status::Ok, "double insert key 17");
+
+    auto reader = index.begin();
+    std::vector<Entry> rows;
+    require(index.scan(*reader, 0, 32, rows) == Status::Conflict,
+            "double scan conflicts on row X");
+    require(index.abort(*reader) == Status::Ok, "double reader abort");
+
+    auto disjoint = index.begin();
+    require(index.scan(*disjoint, 0, 16, rows) == Status::Ok,
+            "double disjoint range proceeds");
+    require(index.commit(*disjoint) == Status::Ok, "double disjoint commit");
+
+    require(index.commit(*writer) == Status::Ok, "double writer commit");
+    require(count_scan(index, 0, 32) == 33, "double insert visible");
+    require(index.validate(), "double validate");
+}
+
 int main() {
     {
         // Single-thread load, cross-leaf cursor walk, duplicate keys.
@@ -195,6 +225,7 @@ int main() {
 
     strict_2pl_phantom();
     strict_2pl_upgrade();
+    double_row_conflict();
 
     std::puts("leaf-range KVL tests OK");
     return 0;

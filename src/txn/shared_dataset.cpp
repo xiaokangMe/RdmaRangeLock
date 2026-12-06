@@ -14,6 +14,8 @@ TreeSeed make_shared_seed(const WorkloadTrace& trace) {
         TreeSeed seed;seed.reserve(trace.config().key_count);
         for(std::size_t k=0;k<trace.config().key_count;++k)
             seed.emplace_back(workload_seed_key(trace.config(),k),k);
+        std::sort(seed.begin(),seed.end(),[](const auto& a,const auto& b){return a.first<b.first;});
+        seed.erase(std::unique(seed.begin(),seed.end(),[](const auto& a,const auto& b){return a.first==b.first;}),seed.end());
         return seed;
     }
     std::unordered_set<idx_key_t> inserts;

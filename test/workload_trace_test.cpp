@@ -76,7 +76,8 @@ int main(){
     if(!fail(official.transactions()[0].operations.size()==1 &&
              skew.transactions()[0].operations.size()==c.operations_per_transaction,
              "official E and historical skew have separate transaction shapes") ||
-       !fail(std::string(WorkloadTrace::key_distribution(c))=="ordered-zipf",
+       !fail(std::string(WorkloadTrace::key_distribution(c))==
+                 (theta>0?"ordered-zipf":"uniform"),
              "explicit skew zipf keeps historical ordered distribution"))return 1;
   }
   // Both scan and insertion anchors become hot; retain the 95/5 mix.

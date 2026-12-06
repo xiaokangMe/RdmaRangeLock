@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <chrono>
 #include <limits>
+#include <memory>
 #include <initializer_list>
 #include <iostream>
 #include <iomanip>
@@ -51,6 +52,9 @@ static int run(int argc, char** argv) {
     auto& hot_schedule = options.hot_schedule;
     auto& scheduled_hot_key = options.scheduled_hot_key;
     auto& scheduled_hot_transactions = options.scheduled_hot_transactions;
+    const bool classic_key = cc == "next-key" || cc == "gap-lock" || cc == "prior-key";
+    const bool composite_key = cc == "lomet-krl" || cc == "graefe-modes";
+    const bool key_range_protocol = classic_key || composite_key;
     // The compact real-leaf executor treats every duplicate Insert as an
     // insertion for split protection, so Deneva appends keep their leaf X.
     const bool compact_leaf_trace=cc=="hierarchical" && policy.leaf_hierarchy &&
@@ -65,10 +69,21 @@ static int run(int argc, char** argv) {
     if(deneva_insert_trace(config) && index_name!="v2")
         throw std::invalid_argument("Deneva duplicate Insert currently requires local v2; use explicit legacy-upsert for other backends");
     auto trace = WorkloadTrace::generate(config);
+    std::unique_ptr<OfficialYcsbEStream> official_stream;
+    if(measured && official_ycsb_e(config.kind))
+        official_stream=std::make_unique<OfficialYcsbEStream>(config,config.threads*policy.coroutines);
+    policy.official_ycsb_e_stream=official_stream.get();
     if (cc == "aries-kvl")
-        return run_aries_kvl_adapter(trace, config, policy, order);
-    if (cc == "leaf-range-kvl")
-        return run_leaf_range_kvl_adapter(trace, config, policy, order);
+        return run_aries_kvl_adapter(trace, config, policy, order, official_stream.get());
+    const bool deneva_single =
+        cc == "deneva-single-range-lock" ||
+        cc == "deneva-single-leaf-range-kvl" ||
+        cc == "leaf-range-kvl";
+    const bool deneva_double =
+        cc == "deneva-double-range-lock" ||
+        cc == "deneva-double-leaf-range-kvl";
+    if (deneva_single || deneva_double)
+        return run_leaf_range_kvl_adapter(trace, config, policy, order, deneva_double, official_stream.get());
     if(hot_schedule) {
         std::unordered_map<idx_key_t,std::size_t> write_frequency;
         for(const auto& txn:trace.transactions())for(const auto& op:txn.operations)
@@ -131,18 +146,19 @@ static int run(int argc, char** argv) {
     RdmaFailureInfo rdma_failure{};
     std::int64_t rdma_failure_shard = -1;
     const auto record_contexts=std::min(config.threads*policy.coroutines,trace.transactions().size());
-    const bool compact_supported=cc=="record-2pl" && index_name!="rdma" && index_name!="rolex-rdma" &&
+    const bool streamed_ycsb_e=official_stream!=nullptr;
+    const bool compact_supported=!streamed_ycsb_e && cc=="record-2pl" && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         record_contexts && record_contexts<=RecordLockTable::max_contexts;
     const bool compact_record=compact_supported && policy.record_lock_table!="generic";
-    const bool compact_key_supported=(classic_key || cc=="graefe-modes") && index_name!="rdma" && index_name!="rolex-rdma" &&
+    const bool compact_key_supported=!streamed_ycsb_e && (classic_key || cc=="graefe-modes") && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         !policy.native_object_locks && !policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
         record_contexts && record_contexts<=RecordLockTable::max_contexts;
     const bool compact_key=compact_key_supported && policy.key_lock_table!="generic";
     if(policy.precision_lock_table!="auto" && cc!="precision-lock")
         throw std::invalid_argument("precision-lock-table is for local precision-lock only");
-    const bool compact_precision_supported=cc=="precision-lock" && index_name!="rdma" && index_name!="rolex-rdma" &&
+    const bool compact_precision_supported=!streamed_ycsb_e && cc=="precision-lock" && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         !policy.native_object_locks && !policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
         !policy.hierarchy_escalation_threshold && !policy.hierarchy_deescalate_after && !policy.deneva_insert_behavior &&
@@ -152,7 +168,7 @@ static int run(int argc, char** argv) {
         throw std::invalid_argument("compact precision requires local fixed trace/state and at most 63 contexts");
     if((!policy.precision_latency || !policy.precision_statistics) && !compact_precision)
         throw std::invalid_argument("precision metrics controls require compact precision");
-    const bool compact_exact_supported=cc=="exact-range" && index_name!="rdma" && index_name!="rolex-rdma" &&
+    const bool compact_exact_supported=!streamed_ycsb_e && cc=="exact-range" && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         !policy.native_object_locks && !policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
         !policy.hierarchy_escalation_threshold && !policy.hierarchy_deescalate_after && !policy.deneva_insert_behavior &&
@@ -162,7 +178,7 @@ static int run(int argc, char** argv) {
         throw std::invalid_argument("compact exact-range requires local fixed trace/state and at most 63 contexts");
     if((!policy.exact_latency || !policy.exact_statistics) && !compact_exact)
         throw std::invalid_argument("exact metrics controls require compact exact-range");
-    const bool compact_hierarchy_supported=cc=="hierarchical" && !config.hierarchy_diagnostics && index_name!="rdma" && index_name!="rolex-rdma" &&
+    const bool compact_hierarchy_supported=!streamed_ycsb_e && cc=="hierarchical" && !config.hierarchy_diagnostics && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         !policy.native_object_locks && !policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
         !policy.hierarchy_escalation_threshold && !policy.hierarchy_deescalate_after && !policy.deneva_insert_behavior &&
@@ -170,7 +186,7 @@ static int run(int argc, char** argv) {
     const bool compact_hierarchy=compact_hierarchy_supported && policy.hierarchy_lock_table!="generic";
     // Real-leaf strict 2PL uses per-attempt plans because page identities move.
     // Only the local in-process authority is supported; RDMA keeps its object path.
-    const bool compact_leaf_supported=cc=="hierarchical" && !config.hierarchy_diagnostics && index_name!="rdma" && index_name!="rolex-rdma" &&
+    const bool compact_leaf_supported=!streamed_ycsb_e && cc=="hierarchical" && !config.hierarchy_diagnostics && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         !policy.native_object_locks && !policy.deneva_insert_behavior &&
@@ -359,7 +375,7 @@ static int run(int argc, char** argv) {
         std::cout << ",data_backend,data_rdma_operations,data_read_bytes,data_write_bytes,data_latch_wait_ns,coroutines,active_contexts,warmup_seconds,warmup_committed,warmup_aborted,warmup_elapsed_ns,coroutine_switches_total,state_rdma_operations,hierarchy_layout,native_object_locks,hierarchy_behavior,isolation_semantics,deneva_early_inserts,deneva_early_unlocks,deneva_split_aborts,deneva_partial_write_aborts,execution_mode";
         std::cout << ",hierarchy_index_paths,hierarchy_read_path";
         std::cout << ",hierarchy_escalation_threshold,hierarchy_deescalate_after,escalation_attempts,escalations,escalation_failures,deescalation_attempts,deescalations,deescalation_failures";
-        std::cout << ",trace_zipf_theta,trace_key_count,trace_transaction_count,trace_operations_per_transaction,trace_range_length,trace_seed,trace_ycsb_unique_keys,trace_key_distribution,trace_scan_semantics,trace_request_distribution,trace_hotspot_data_fraction,trace_hotspot_opn_fraction,ycsb_insert_behavior,trace_key_scale,index_entries_final";
+        std::cout << ",trace_zipf_theta,trace_key_count,trace_transaction_count,configured_transaction_count,trace_operations_per_transaction,trace_range_length,trace_seed,trace_ycsb_unique_keys,trace_key_distribution,trace_scan_semantics,trace_request_distribution,trace_hotspot_data_fraction,trace_hotspot_opn_fraction,ycsb_insert_behavior,trace_key_scale,index_entries_final,trace_transaction_source";
         std::cout << ",rdma_lock_slots_per_shard";
         for(std::size_t shard=0;shard<kRemoteLockShards;++shard)
             std::cout << ",rdma_lock_slot_peak_" << shard << ",rdma_lock_capacity_required_" << shard;
@@ -436,12 +452,14 @@ static int run(int argc, char** argv) {
             << ',' << stats.policy.deescalation_attempts << ',' << stats.policy.deescalations << ',' << stats.policy.deescalation_failures;
         const bool ycsb = config.kind == WorkloadKind::YcsbA || config.kind == WorkloadKind::YcsbB || is_ycsb_e(config.kind);
         std::cout << ',' << std::setprecision(17) << config.zipf_theta << ',' << config.key_count
+                  << ',' << (official_stream ? std::string{} : std::to_string(config.transaction_count))
                   << ',' << config.transaction_count << ',' << workload_operations_per_transaction(config)
                   << ',' << config.range_length << ',' << config.seed << ',' << config.ycsb_unique_keys
                   << ',' << (ycsb?WorkloadTrace::key_distribution(config):"not-applicable")
                   << ',' << (official_ycsb_e(config.kind)?"sorted-key-count-limited":is_ycsb_e(config.kind)?"fixed-key-width-clipped":"not-applicable")
                   << ',' << config.request_distribution << ',' << config.hotspot_data_fraction << ',' << config.hotspot_opn_fraction
-                  << ',' << (deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ',' << workload_key_scale(config) << ',' << index->size();
+                  << ',' << (deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ',' << workload_key_scale(config) << ',' << index->size()
+                  << ',' << (official_stream ? "generated-stream" : "finite-trace");
         std::cout << ',' << rdma_diag.slots_per_shard;
         for(std::size_t shard=0;shard<kRemoteLockShards;++shard)
             std::cout << ',' << rdma_diag.slot_peaks[shard] << ',' << rdma_diag.capacity_required[shard];

@@ -4,6 +4,7 @@
 #include <functional>
 namespace rrl {
 class LocalNativePolicyState;
+class OfficialYcsbEStream;
 enum class PolicyProtocol { Record, Gap, NextKey, Hierarchy, Predicate, None, ExactRange, PriorKey, Precision, Griffin, LometKrl, GraefeModes, LeafRange };
 struct PolicyRunConfig {
     // Local record-only backend; auto keeps generic for unsupported geometry.
@@ -48,6 +49,7 @@ struct PolicyRunConfig {
     std::function<void()> measurement_begin;
     LocalNativePolicyState* shared_local_state{nullptr};
     bool index_preloaded{false};
+    OfficialYcsbEStream* official_ycsb_e_stream{nullptr};
 };
 struct PolicyStats {
     std::uint64_t hierarchy_lease_bytes{0},hierarchy_plan_bytes{0},hierarchy_cas_retries{0};

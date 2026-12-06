@@ -36,7 +36,8 @@ constexpr std::size_t kLockArena = std::size_t(1) << 23;
 // allocated from a per-Index arena so a waiting scanner never observes a
 // dangling pointer after the record is undone.
 struct RidLock {
-    std::atomic<txnid_t> owner{0};
+    std::atomic<txnid_t> owner{0};       // X owner, or uncommitted-insert slot owner
+    std::atomic<std::uint32_t> readers{0}; // shared S holders for double mode
     std::atomic<bool> wounded{false};
 };
 
@@ -95,7 +96,11 @@ struct Index::Transaction::State {
     };
     std::vector<ReadPage> reads;
     std::vector<Page*> writes;
-    std::vector<RidLock*> locks;
+    struct HeldLock {
+        RidLock* lock;
+        bool exclusive;
+    };
+    std::vector<HeldLock> locks;
     std::vector<Entry> undo; // insert-only undo log
     struct HeldLeaf {
         Page* page;
@@ -108,6 +113,7 @@ struct Index::Impl {
     std::size_t order;
     Isolation isolation;
     WaitPolicy policy;
+    Granularity granularity;
     std::chrono::milliseconds wait_timeout;
     std::vector<std::unique_ptr<Page>> pages;
     std::mutex page_directory;
@@ -117,6 +123,7 @@ struct Index::Impl {
     std::atomic<std::size_t> records{0};
     std::atomic<std::uint64_t> s_acquires{0}, x_acquires{0}, leaf_conflicts{0};
     std::atomic<std::uint64_t> key_acquires{0}, key_conflicts{0}, key_waits{0}, wounds{0};
+    std::atomic<std::uint64_t> row_s_acquires{0}, row_x_acquires{0}, row_conflicts{0};
     std::atomic<std::uint64_t> wound_aborts{0}, validation_aborts{0};
     std::atomic<std::uint64_t> splits{0}, inserts{0}, deletes{0}, undos{0};
     std::atomic<std::uint64_t> held_locks{0}, peak_locks{0};
@@ -125,8 +132,9 @@ struct Index::Impl {
 
     using State = Transaction::State;
 
-    explicit Impl(std::size_t o, Isolation iso, WaitPolicy p, std::chrono::milliseconds t)
-        : order(o), isolation(iso), policy(p), wait_timeout(t),
+    explicit Impl(std::size_t o, Isolation iso, WaitPolicy p, Granularity g,
+                  std::chrono::milliseconds t)
+        : order(o), isolation(iso), policy(p), granularity(g), wait_timeout(t),
           lock_arena(new RidLock[kLockArena]) {
         if (o < 4) throw std::invalid_argument("leaf-range KVL order >= 4 required");
         root = make_page(true);
@@ -136,8 +144,10 @@ struct Index::Impl {
         const auto index = lock_next.fetch_add(1, std::memory_order_relaxed);
         RidLock* lock = index < kLockArena ? &lock_arena[index] : new RidLock();
         lock->owner.store(owner, std::memory_order_release);
+        lock->readers.store(0, std::memory_order_relaxed);
         lock->wounded.store(false, std::memory_order_relaxed);
         ++key_acquires;
+        if (granularity == Granularity::Double) ++row_x_acquires;
         return lock;
     }
 
@@ -269,15 +279,16 @@ struct Index::Impl {
     }
 
     bool wounded_tx(const State& tx) const {
-        for (auto* lock : tx.locks)
-            if (lock->wounded.load(std::memory_order_acquire)) return true;
+        for (const auto& held : tx.locks)
+            if (held.lock->wounded.load(std::memory_order_acquire)) return true;
         return false;
     }
 
     void release_locks(State& tx) {
-        for (auto* lock : tx.locks) {
-            lock->owner.store(0, std::memory_order_release);
-            lock->wounded.store(false, std::memory_order_relaxed);
+        for (const auto& held : tx.locks) {
+            if (held.exclusive) held.lock->owner.store(0, std::memory_order_release);
+            else held.lock->readers.fetch_sub(1, std::memory_order_acq_rel);
+            held.lock->wounded.store(false, std::memory_order_relaxed);
         }
         tx.locks.clear();
     }
@@ -338,6 +349,85 @@ struct Index::Impl {
             std::this_thread::yield();
         }
         return Status::Conflict;
+    }
+
+    // Deneva double mode: every touched row takes an S/X lock as well as the
+    // leaf/range lock. Row locks are held until commit, matching Deneva's
+    // finish()/unlock_read_data + unlock_read_range split.
+    Status lock_row(State& tx, RidLock* lock, bool write) {
+        if (!lock) return Status::Invalid;
+        for (auto& held : tx.locks) {
+            if (held.lock != lock) continue;
+            if (held.exclusive || !write) return Status::Ok;
+            // S -> X upgrade: drop our reader slot, then claim X only if no
+            // other reader remains.
+            lock->readers.fetch_sub(1, std::memory_order_acq_rel);
+            txnid_t expected = 0;
+            if (lock->owner.compare_exchange_strong(
+                    expected, tx.id, std::memory_order_acq_rel,
+                    std::memory_order_acquire) &&
+                lock->readers.load(std::memory_order_acquire) == 0) {
+                held.exclusive = true;
+                ++key_acquires;
+                ++row_x_acquires;
+                return Status::Ok;
+            }
+            if (expected == 0) lock->owner.store(0, std::memory_order_release);
+            lock->readers.fetch_add(1, std::memory_order_acq_rel);
+            ++key_conflicts;
+            ++row_conflicts;
+            return Status::Conflict;
+        }
+        if (!write) {
+            for (;;) {
+                const auto owner = lock->owner.load(std::memory_order_acquire);
+                if (owner == tx.id) return Status::Ok; // our X covers S
+                if (owner != 0) {
+                    ++key_conflicts;
+                    ++row_conflicts;
+                    const auto waited = wait_lock(tx, lock);
+                    return waited == Status::Ok ? Status::Conflict : waited;
+                }
+                auto readers = lock->readers.load(std::memory_order_acquire);
+                if (lock->owner.load(std::memory_order_acquire) != 0) continue;
+                if (!lock->readers.compare_exchange_weak(
+                        readers, readers + 1, std::memory_order_acq_rel,
+                        std::memory_order_acquire))
+                    continue;
+                if (lock->owner.load(std::memory_order_acquire) != 0) {
+                    lock->readers.fetch_sub(1, std::memory_order_acq_rel);
+                    continue;
+                }
+                tx.locks.push_back({lock, false});
+                ++key_acquires;
+                ++row_s_acquires;
+                return Status::Ok;
+            }
+        }
+        txnid_t expected = 0;
+        if (!lock->owner.compare_exchange_strong(
+                expected, tx.id, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            ++key_conflicts;
+            ++row_conflicts;
+            const auto waited = wait_lock(tx, lock);
+            return waited == Status::Ok ? Status::Conflict : waited;
+        }
+        if (lock->readers.load(std::memory_order_acquire) != 0) {
+            lock->owner.store(0, std::memory_order_release);
+            ++key_conflicts;
+            ++row_conflicts;
+            return Status::Conflict;
+        }
+        tx.locks.push_back({lock, true});
+        ++key_acquires;
+        ++row_x_acquires;
+        return Status::Ok;
+    }
+
+    Status lock_row_if_double(State& tx, RidLock* lock) {
+        if (granularity != Granularity::Double) return Status::Ok;
+        return lock_row(tx, lock, false);
     }
 
     void note_read(State& tx, Page* page) {
@@ -446,6 +536,11 @@ struct Index::Impl {
                     const auto& first_cluster = next->clusters.front();
                     const auto& first_rid = first_cluster.rids.front();
                     const Entry entry{first_cluster.key, first_rid.rid, first_rid.value};
+                    const auto row_locked = lock_row_if_double(tx, first_rid.lock);
+                    if (row_locked != Status::Ok) {
+                        unlock_tx(tx, next, false);
+                        return row_locked;
+                    }
                     if (const auto owner = lock_owner(first_rid.lock); owner && owner != tx.id) {
                         unlock_tx(tx, next, false);
                         if (isolation == Isolation::ReadCommitted) return Status::Conflict;
@@ -474,6 +569,11 @@ struct Index::Impl {
             const auto locked = lock_tx(tx, target, false);
             if (locked != Status::Ok) return locked;
             RidLock* rid_lock = target->clusters[key_slot].rids[rid_slot].lock;
+            const auto row_locked = lock_row_if_double(tx, rid_lock);
+            if (row_locked != Status::Ok) {
+                unlock_tx(tx, target, false);
+                return row_locked;
+            }
             if (const auto owner = lock_owner(rid_lock); owner && owner != tx.id) {
                 unlock_tx(tx, target, false);
                 if (isolation == Isolation::ReadCommitted) return Status::Conflict;
@@ -741,7 +841,7 @@ struct Index::Impl {
             }
             RidLock* lock = allocate_lock(tx.id);
             rids.insert(position, Page::RidValue{entry.rid, entry.value, lock});
-            tx.locks.push_back(lock);
+            tx.locks.push_back({lock, true});
             ++leaf->version;
             ++records;
             ++inserts;
@@ -784,7 +884,10 @@ struct Index::Impl {
                     continue;
                 }
             }
-            if (position->lock) position->lock->owner.store(0, std::memory_order_release);
+            if (position->lock) {
+                position->lock->owner.store(0, std::memory_order_release);
+                position->lock->readers.store(0, std::memory_order_release);
+            }
             cluster->rids.erase(position);
             if (cluster->rids.empty()) leaf->clusters.erase(cluster);
             ++leaf->version;
@@ -815,8 +918,8 @@ txnid_t Index::Transaction::id() const { return state_->id; }
 bool Index::Transaction::active() const { return state_->active; }
 
 Index::Index(std::size_t order, Isolation isolation, WaitPolicy policy,
-             std::chrono::milliseconds wait_timeout)
-    : impl_(new Impl(order, isolation, policy, wait_timeout)) {}
+             std::chrono::milliseconds wait_timeout, Granularity granularity)
+    : impl_(new Impl(order, isolation, policy, granularity, wait_timeout)) {}
 Index::~Index() = default;
 
 std::unique_ptr<Index::Transaction> Index::begin(txnid_t age) {
@@ -938,6 +1041,11 @@ Status Index::next(Transaction& transaction, Cursor& cursor, Entry& result) {
                 const auto locked = impl_->lock_tx(tx, target, false);
                 if (locked != Status::Ok) return locked;
                 RidLock* rid_lock = target->clusters[slot].rids[rid_slot].lock;
+                const auto row_locked = impl_->lock_row_if_double(tx, rid_lock);
+                if (row_locked != Status::Ok) {
+                    impl_->unlock_tx(tx, target, false);
+                    return row_locked;
+                }
                 if (const auto owner = impl_->lock_owner(rid_lock); owner && owner != tx.id) {
                     impl_->unlock_tx(tx, target, false);
                     return Status::Conflict;
@@ -1016,6 +1124,12 @@ Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std
                         return Status::Ok;
                     }
                     RidLock* rid_lock = item.rids[r].lock;
+                    const auto row_locked = impl_->lock_row_if_double(tx, rid_lock);
+                    if (row_locked != Status::Ok) {
+                        impl_->unlock_tx(tx, page, false);
+                        hold.release();
+                        return row_locked;
+                    }
                     if (const auto owner = impl_->lock_owner(rid_lock); owner && owner != tx.id) {
                         if (impl_->isolation == Isolation::ReadCommitted) continue;
                         impl_->unlock_tx(tx, page, false);
@@ -1081,9 +1195,11 @@ bool Index::validate() const {
     if (!locks_released) return false;
     const auto used = std::min(impl_->lock_next.load(std::memory_order_acquire), kLockArena);
     for (std::size_t n = 0; n < used; ++n)
-        if (impl_->lock_arena[n].owner.load(std::memory_order_acquire) != 0) {
-            std::fprintf(stderr, "validate: rid lock %zu owner=%llu\n", n,
-                         (unsigned long long)impl_->lock_arena[n].owner.load(std::memory_order_acquire));
+        if (impl_->lock_arena[n].owner.load(std::memory_order_acquire) != 0 ||
+            impl_->lock_arena[n].readers.load(std::memory_order_acquire) != 0) {
+            std::fprintf(stderr, "validate: rid lock %zu owner=%llu readers=%lu\n", n,
+                         (unsigned long long)impl_->lock_arena[n].owner.load(std::memory_order_acquire),
+                         (unsigned long)impl_->lock_arena[n].readers.load(std::memory_order_acquire));
             return false;
         }
     auto fail = [](Page* page, const char* why) {
@@ -1165,6 +1281,9 @@ Metrics Index::metrics() const {
     m.leaf_conflicts = impl_->leaf_conflicts.load(std::memory_order_relaxed);
     m.key_acquires = impl_->key_acquires.load(std::memory_order_relaxed);
     m.key_conflicts = impl_->key_conflicts.load(std::memory_order_relaxed);
+    m.row_s_acquires = impl_->row_s_acquires.load(std::memory_order_relaxed);
+    m.row_x_acquires = impl_->row_x_acquires.load(std::memory_order_relaxed);
+    m.row_conflicts = impl_->row_conflicts.load(std::memory_order_relaxed);
     m.key_waits = impl_->key_waits.load(std::memory_order_relaxed);
     m.wounds = impl_->wounds.load(std::memory_order_relaxed);
     m.wound_aborts = impl_->wound_aborts.load(std::memory_order_relaxed);

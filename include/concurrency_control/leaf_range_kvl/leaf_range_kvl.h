@@ -39,6 +39,11 @@ enum class Isolation { Strict2PL, Strict, ReadCommitted };
 //   WoundWait: older requester wounds the younger holder and waits; younger waits.
 enum class WaitPolicy { NoWait, WaitDie, WoundWait };
 
+// Deneva's two range-lock layouts:
+//   Single: leaf/range S/X only (RDMA_SINGLE_RANGE_LOCK).
+//   Double: leaf/range S/X plus per-row S/X (RDMA_DOUBLE_RANGE_LOCK).
+enum class Granularity { Single, Double };
+
 struct Entry {
     idx_key_t key{0};
     rid_t rid{0};
@@ -54,6 +59,9 @@ struct Metrics {
     std::uint64_t leaf_conflicts{0};
     std::uint64_t key_acquires{0};
     std::uint64_t key_conflicts{0};
+    std::uint64_t row_s_acquires{0};
+    std::uint64_t row_x_acquires{0};
+    std::uint64_t row_conflicts{0};
     std::uint64_t key_waits{0};
     std::uint64_t wounds{0};
     std::uint64_t wound_aborts{0};
@@ -95,7 +103,8 @@ public:
 
     explicit Index(std::size_t order = 128, Isolation isolation = Isolation::Strict,
                    WaitPolicy policy = WaitPolicy::NoWait,
-                   std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(100));
+                   std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(100),
+                   Granularity granularity = Granularity::Single);
     ~Index();
     Index(const Index&) = delete;
     Index& operator=(const Index&) = delete;

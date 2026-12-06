@@ -19,6 +19,7 @@
 
 using namespace rrl::aries;
 using Clock = std::chrono::steady_clock;
+namespace {
 struct Config {
     std::uint64_t keys=2097152, trace_txns=5000, ops=1, width=100, seed=8;
     unsigned threads=32, order=128, timeout_ms=100, max_attempts=1000;
@@ -26,6 +27,14 @@ struct Config {
 };
 struct Op { bool insert; std::uint64_t key,end,value; };
 using Trace=std::vector<std::vector<Op>>;
+std::vector<Op> convert_transaction(const rrl::TransactionTrace& source) {
+    std::vector<Op> operations;
+    operations.reserve(source.operations.size());
+    for(const auto& operation:source.operations)
+        operations.push_back({operation.kind==rrl::OperationKind::Insert,
+                              operation.key,operation.end_key,operation.value});
+    return operations;
+}
 Trace convert_trace(const rrl::WorkloadTrace& source) {
     Trace trace;
     trace.reserve(source.transactions().size());
@@ -58,19 +67,30 @@ struct Stats {
         return *this;
     }
 };
-Stats run(Index& index,const Trace& trace,const Config& c,double seconds,std::atomic<std::uint64_t>& rid) {
+Stats run(Index& index,const Trace& trace,const Config& c,double seconds,std::atomic<std::uint64_t>& rid,rrl::OfficialYcsbEStream* stream) {
     std::atomic<unsigned> ready{0};std::atomic<bool> go{false};
     Clock::time_point begin,deadline;
     std::vector<Stats> local(c.threads);std::vector<std::thread> workers;
     std::vector<std::exception_ptr> exceptions(c.threads);
     for(unsigned id=0;id<c.threads;++id)workers.emplace_back([&,id]{
         ++ready;while(!go.load(std::memory_order_acquire))std::this_thread::yield();
+        rrl::TransactionTrace outstanding_stream_txn;
+        bool stream_insert_reserved=false;
         try {
             auto& s=local[id];std::size_t pos=id;
             while(Clock::now()<deadline) {
-                const auto& ops=trace[pos];
+                auto& streamed=outstanding_stream_txn;
+                std::vector<Op> streamed_operations;
+                const std::vector<Op>* operations=nullptr;
+                if(stream) {
+                    if(!stream->next(id,streamed,deadline))break;
+                    stream_insert_reserved=!streamed.operations.empty() && streamed.operations.front().kind==rrl::OperationKind::Insert;
+                    streamed_operations=convert_transaction(streamed);
+                    operations=&streamed_operations;
+                } else operations=&trace[pos];
+                const auto& ops=*operations;
                 const auto rid_base=rid.fetch_add(ops.size(),std::memory_order_relaxed);
-                bool done=false;
+                bool done=false,committed=false;
                 for(unsigned attempt=0;attempt<c.max_attempts;++attempt) {
                     if(Clock::now()>=deadline){++s.unfinished;done=true;break;}
                     auto tx=index.begin();++s.attempts;
@@ -97,6 +117,7 @@ Stats run(Index& index,const Trace& trace,const Config& c,double seconds,std::at
                     }
                     if(status==Status::Ok && !expired && Clock::now()<deadline) {
                         if(index.commit(*tx)!=Status::Ok)throw std::runtime_error("commit failed");
+                        committed=true;
                         if(Clock::now()<deadline){++s.commits;s.scans+=scans;s.inserts+=inserts;s.rows+=rows;s.checksum+=checksum;}
                         else {++s.late_commits;s.late_inserts+=inserts;}
                         done=true;break;
@@ -107,10 +128,19 @@ Stats run(Index& index,const Trace& trace,const Config& c,double seconds,std::at
                     else if(status!=Status::Ok){++s.errors;throw std::runtime_error("unexpected operation status "+std::to_string(int(status)));}
                     if(expired || Clock::now()>=deadline){++s.unfinished;done=true;break;}
                 }
+                if(stream) {
+                    stream->complete(id,streamed,committed);
+                    stream_insert_reserved=false;
+                }
                 if(!done)++s.exhausted;
                 pos+=c.threads;if(pos>=trace.size())pos=id;
             }
-        } catch(...) {exceptions[id]=std::current_exception();}
+        } catch(...) {
+            if(stream_insert_reserved && stream) {
+                try {stream->complete(id,outstanding_stream_txn,false);} catch(...) {}
+            }
+            exceptions[id]=std::current_exception();
+        }
     });
     while(ready.load()!=c.threads)std::this_thread::yield();
     begin=Clock::now();deadline=begin+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
@@ -131,10 +161,11 @@ void stats_json(const Stats& s) {
       <<",\"committed_scan_rows\":"<<s.rows<<",\"checksum\":"<<s.checksum
       <<",\"window_s\":"<<s.elapsed<<",\"drain_s\":"<<s.drain<<"}";
 }
+}  // namespace
 int rrl::run_aries_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
                                   const rrl::WorkloadConfig& workload,
                                   const rrl::PolicyRunConfig& policy,
-                                  std::size_t order) try {
+                                  std::size_t order, rrl::OfficialYcsbEStream* stream) try {
     Config c;
     c.keys = workload.key_count;
     c.trace_txns = workload.transaction_count;
@@ -170,13 +201,13 @@ int rrl::run_aries_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     if (!index.validate() || index.size() != c.keys)
         throw std::runtime_error("initial validation failed");
     std::atomic<std::uint64_t> rid{c.keys + 1};
-    auto warm = run(index, trace, c, c.warmup, rid);
+    auto warm = run(index, trace, c, c.warmup, rid, stream);
     const auto warm_size = index.size();
     if (!index.validate() || warm_size != c.keys + warm.inserts + warm.late_inserts ||
         index.metrics().live_lock_names != 0)
         throw std::runtime_error("warmup validation/accounting failed");
     auto before = index.metrics();
-    auto measure = run(index, trace, c, c.duration, rid);
+    auto measure = run(index, trace, c, c.duration, rid, stream);
     const auto final_size = index.size();
     auto after = index.metrics();
     if (!index.validate() || final_size != warm_size + measure.inserts + measure.late_inserts ||
@@ -185,7 +216,8 @@ int rrl::run_aries_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     std::cout << std::setprecision(12)
               << "{\"algorithm\":\"aries-kvl-paper\",\"policy\":\"wait-deadlock-detect\""
               << ",\"theta\":" << c.theta << ",\"keys\":" << c.keys
-              << ",\"threads\":" << c.threads << ",\"trace_txns\":" << c.trace_txns
+              << ",\"threads\":" << c.threads << ",\"configured_txns\":" << c.trace_txns
+              << ",\"transaction_source\":\"" << (stream ? "generated-stream" : "finite-trace") << "\""
               << ",\"ops_per_txn\":1,\"range_length\":" << c.width
               << ",\"seed\":" << c.seed << ",\"order\":" << c.order
               << ",\"load_s\":" << load_s << ",\"after_warmup_size\":" << warm_size

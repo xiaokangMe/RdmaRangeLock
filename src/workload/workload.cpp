@@ -3,6 +3,7 @@
 #include "legacy_ycsb_e_skew.h"
 
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <cctype>
 #include <limits>
@@ -154,6 +155,14 @@ WorkloadTrace WorkloadTrace::generate(const WorkloadConfig& c) {
         throw std::invalid_argument("official YCSB-E requires at least one initial record");
     if (!std::isfinite(c.zipf_theta) || c.zipf_theta < 0)
         throw std::invalid_argument("zipf theta must be finite and nonnegative");
+    if (official_ycsb_e(c.kind)) {
+        if (c.read_proportion != 0.0 || c.update_proportion != 0.0)
+            throw std::invalid_argument("official YCSB-E supports scan/insert only");
+        if (!std::isfinite(c.scan_proportion) || !std::isfinite(c.insert_proportion) ||
+            c.scan_proportion < 0.0 || c.insert_proportion < 0.0 ||
+            std::abs(c.scan_proportion + c.insert_proportion - 1.0) > 1e-9)
+            throw std::invalid_argument("official YCSB-E scan/insert proportions must sum to 1");
+    }
     if (is_ycsb_e(c.kind) && !c.range_length)
         throw std::invalid_argument("YCSB-E scan width must be positive");
     if (c.kind == WorkloadKind::YcsbESkew &&
@@ -186,12 +195,12 @@ WorkloadTrace WorkloadTrace::generate(const WorkloadConfig& c) {
     idx_key_t next_insert_key = c.key_count;
     idx_key_t acknowledged_max = c.key_count - 1;
     std::vector<idx_key_t> official_initial_keys;
-    std::vector<idx_key_t> official_inserted_keys;
+    std::set<idx_key_t> official_inserted_keys;
+    std::set<idx_key_t> official_committed_logical_keys;
     if (official_ycsb_e(c.kind)) {
         official_key_chooser =
             std::make_unique<workload_detail::OfficialYcsbEKeyChooser>(c);
         official_initial_keys.reserve(c.key_count);
-        official_inserted_keys.reserve(c.transaction_count / 20 + 1);
         for (idx_key_t logical = 0; logical < c.key_count; ++logical)
             official_initial_keys.push_back(ycsb_string_order_key(logical));
         std::sort(official_initial_keys.begin(), official_initial_keys.end());
@@ -205,10 +214,18 @@ WorkloadTrace WorkloadTrace::generate(const WorkloadConfig& c) {
         x.txn_id = i + 1;
         if (c.kind == WorkloadKind::TpccPayment) payment(x, c, i, t.max_key_);
         else if (c.kind == WorkloadKind::TpccNewOrder) new_order(x, c, g, i, t.max_key_);
-        else if (c.kind == WorkloadKind::YcsbE)
+        else if (c.kind == WorkloadKind::YcsbE) {
             workload_detail::generate_official_ycsb_e(
                 x, c, g, *official_key_chooser, next_insert_key, acknowledged_max,
-                official_initial_keys, official_inserted_keys, i, t.max_key_);
+                official_initial_keys, official_inserted_keys,
+                official_committed_logical_keys,i,t.max_key_);
+            if(x.operations.front().kind==OperationKind::Insert) {
+                const auto inserted_key=x.operations.front().key;
+                official_inserted_keys.insert(inserted_key);
+                official_committed_logical_keys.insert(next_insert_key);
+                acknowledged_max=next_insert_key++;
+            }
+        }
         else if (c.kind == WorkloadKind::YcsbESkew)
             workload_detail::generate_legacy_ycsb_e_skew(
                 x, c, g, [&](std::mt19937_64& random) { return key(random, c, z); },

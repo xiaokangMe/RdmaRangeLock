@@ -194,7 +194,8 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
             if (n > 1) throw std::invalid_argument("ycsb-unique-keys must be 0 or 1");
             config.ycsb_unique_keys = n != 0;
         }
-        else if (option == "--range") config.range_length = parse_unsigned(value, option);
+        else if (option == "--range" || option == "--maxscanlength" || option == "--max-scan-length")
+            config.range_length = parse_unsigned(value, option);
         else if (option == "--bucket") {
             if (value == "auto") bucket_auto = true;
             else { config.hierarchy_bucket_width = parse_unsigned(value, option); bucket_auto = false; }
@@ -270,7 +271,7 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         throw std::invalid_argument("hot-schedule requires finite local record-2pl with at least two OS threads");
     if(policy.record_lock_table!="auto" && cc!="record-2pl")
         throw std::invalid_argument("record-lock-table is for local record-2pl only");
-    const std::set<std::string> protocols{"none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl", "aries-kvl", "leaf-range-kvl"};
+    const std::set<std::string> protocols{"none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl", "aries-kvl", "leaf-range-kvl", "deneva-single-range-lock", "deneva-double-range-lock", "deneva-single-leaf-range-kvl", "deneva-double-leaf-range-kvl"};
     if (index_name != "v1" && index_name != "v2" && index_name != "blink" && index_name != "griffin" && index_name != "rolex" && index_name != "rdma" && index_name != "rolex-rdma") throw std::invalid_argument("unknown index: " + index_name);
     if(index_name=="griffin" && cc!="griffin-pl")
         throw std::invalid_argument("index griffin requires cc griffin-pl; RDMA uses the shared remote backend");
@@ -284,7 +285,7 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         policy.coordinator_port || policy.hierarchy_escalation_threshold>1048576 || policy.hierarchy_deescalate_after>1048576))
         throw std::invalid_argument("granularity conversion requires fixed buckets with local/native RDMA state and bounded thresholds");
     if (!protocols.count(cc)) throw std::invalid_argument("unknown cc: " + cc);
-    if (cc == "aries-kvl" || cc == "leaf-range-kvl" || cc == "precision-lock" || cc == "griffin-pl" || cc == "rdma-precision-lock" || cc == "rdma-griffin-pl" || cc == "predicate" || cc == "rdma-predicate" || cc == "exact-range" || cc == "rdma-exact-range" || cc == "citron" || cc == "rdma-citron" || policy.warmup_seconds || policy.coroutines>1) measured = true;
+    if (cc == "aries-kvl" || cc == "leaf-range-kvl" || cc == "deneva-single-range-lock" || cc == "deneva-double-range-lock" || cc == "deneva-single-leaf-range-kvl" || cc == "deneva-double-leaf-range-kvl" || cc == "precision-lock" || cc == "griffin-pl" || cc == "rdma-precision-lock" || cc == "rdma-griffin-pl" || cc == "predicate" || cc == "rdma-predicate" || cc == "exact-range" || cc == "rdma-exact-range" || cc == "citron" || cc == "rdma-citron" || policy.warmup_seconds || policy.coroutines>1) measured = true;
     if(!policy.coroutines || policy.coroutines>4096 || config.threads>4096/policy.coroutines ||
        policy.coroutine_stack_bytes<65536 || policy.coroutine_stack_bytes>16777216 || policy.warmup_seconds>600000)
         throw std::invalid_argument("runtime geometry bounds");
@@ -343,6 +344,8 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
     if (::inet_pton(AF_INET, rdma_host.c_str(), &address) != 1)
         throw std::invalid_argument("rdma-host must be an IPv4 address");
 
+    extra.griffin_queue = griffin_queue;
+    extra.griffin_sync_limit = griffin_sync_limit;
     return options;
 }
 

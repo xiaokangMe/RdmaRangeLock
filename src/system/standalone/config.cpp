@@ -4,12 +4,56 @@
 #include "concurrency_control/lock_manager/remote_lock_manager.h"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iterator>
 #include <set>
 #include <stdexcept>
 
 namespace rrl::system::standalone {
+
+namespace {
+
+std::string trim_copy(std::string value) {
+    const auto not_space = [](unsigned char ch) { return !std::isspace(ch); };
+    value.erase(value.begin(), std::find_if(value.begin(), value.end(), not_space));
+    value.erase(std::find_if(value.rbegin(), value.rend(), not_space).base(), value.end());
+    return value;
+}
+
+bool looks_numeric(const std::string& value) {
+    return !value.empty() &&
+           value.find_first_not_of("+-0123456789.eE") == std::string::npos &&
+           value.find_first_of("0123456789") != std::string::npos;
+}
+
+std::map<std::string, ConfigScalar> parse_properties(const std::string& input) {
+    std::map<std::string, ConfigScalar> result;
+    std::size_t begin = 0;
+    while (begin <= input.size()) {
+        const auto end = input.find('\n', begin);
+        std::string line = input.substr(begin, end == std::string::npos
+                                                   ? std::string::npos : end - begin);
+        begin = end == std::string::npos ? input.size() + 1 : end + 1;
+        line = trim_copy(line);
+        if (line.empty() || line[0] == '#' || line[0] == '!') continue;
+        const auto equal = line.find('=');
+        if (equal == std::string::npos)
+            throw std::invalid_argument("property line without '=': " + line);
+        const auto key = trim_copy(line.substr(0, equal));
+        const auto value = trim_copy(line.substr(equal + 1));
+        if (key.empty()) throw std::invalid_argument("empty property key");
+        if (value == "true" || value == "false")
+            result[key] = {ConfigScalar::Boolean, value};
+        else if (looks_numeric(value))
+            result[key] = {ConfigScalar::Number, value};
+        else
+            result[key] = {ConfigScalar::String, value};
+    }
+    return result;
+}
+
+}  // namespace
 
 // Bucket width policy for v6, measured rather than guessed: see
 // docs/notes/v6-bucket-width-2026-11-01.md. A range scan wants a wide bucket so
@@ -63,15 +107,23 @@ void load_config(const std::string& path, WorkloadConfig& config,
     std::ifstream input(path);
     if (!input) throw std::invalid_argument("failed to read config: " + path);
     const std::string text((std::istreambuf_iterator<char>(input)), {});
-    const auto values = FlatConfigParser(text).parse();
+    const auto first = text.find_first_not_of(" \t\r\n");
+    const bool properties = first != std::string::npos && text[first] != '{';
+    const auto values = properties ? parse_properties(text) : FlatConfigParser(text).parse();
     const std::set<std::string> metadata{"version", "lock_kind", "range_reads", "transport",
-        "key_type", "duplicate_keys", "range_semantics", "record_lock", "gap_lock", "name", "tree_pages", "tree_records"};
+        "key_type", "duplicate_keys", "range_semantics", "record_lock", "gap_lock", "name", "tree_pages", "tree_records",
+        "readallfields", "fieldcount", "fieldlength",
+        "zipf_values", "thread_values", "order_values"};
     const std::map<std::string, std::size_t*> integers{
         {"key_count", &config.key_count}, {"keys", &config.key_count},
+        {"recordcount", &config.key_count},
         {"transaction_count", &config.transaction_count}, {"transactions", &config.transaction_count},
+        {"operationcount", &config.transaction_count},
         {"operations_per_transaction", &config.operations_per_transaction}, {"operations", &config.operations_per_transaction},
         {"range_length", &config.range_length}, {"range", &config.range_length},
-        {"threads", &config.threads}, {"duration", &config.duration_seconds}, {"duration_seconds", &config.duration_seconds},
+        {"maxscanlength", &config.range_length},
+        {"threads", &config.threads}, {"threadcount", &config.threads},
+        {"duration", &config.duration_seconds}, {"duration_seconds", &config.duration_seconds},
         {"hierarchy_bucket_width", &config.hierarchy_bucket_width}, {"bucket", &config.hierarchy_bucket_width},
         {"tpcc_items_per_order", &config.tpcc_items_per_order}, {"items", &config.tpcc_items_per_order},
         {"griffin_sync_batch_limit", &griffin_sync_limit}, {"griffin_queue_capacity", &griffin_queue}, {"coroutines", &policy.coroutines}, {"coroutine_stack_bytes", &policy.coroutine_stack_bytes},
@@ -99,6 +151,37 @@ void load_config(const std::string& path, WorkloadConfig& config,
             if(value.kind!=ConfigScalar::String || (value.text!="threads" && value.text!="coroutines"))
                 throw std::invalid_argument("execution_mode must be threads or coroutines");
             policy.use_coroutines=value.text=="coroutines";measured=true;
+        } else if (key == "workload") {
+            if (value.kind != ConfigScalar::String)
+                throw std::invalid_argument("workload: expected string");
+            if (value.text.find("CoreWorkload") == std::string::npos)
+                config.kind = WorkloadTrace::parse_kind(value.text);
+        } else if (key == "requestdistribution") {
+            if (value.kind != ConfigScalar::String)
+                throw std::invalid_argument("requestdistribution: expected string");
+            if (value.text != "auto" && value.text != "uniform" &&
+                value.text != "zipfian" && value.text != "hotspot")
+                throw std::invalid_argument("unsupported requestdistribution: " + value.text);
+            config.request_distribution = value.text;
+        } else if (key == "zipfianconstant") {
+            if (value.kind != ConfigScalar::Number)
+                throw std::invalid_argument("zipfianconstant: expected number");
+            config.zipf_theta = parse_real(value.text, key);
+        } else if (key == "readproportion" || key == "updateproportion" ||
+                   key == "scanproportion" || key == "insertproportion") {
+            if (value.kind != ConfigScalar::Number)
+                throw std::invalid_argument(key + ": expected number");
+            const double fraction = parse_real(value.text, key);
+            if (key == "readproportion") config.read_proportion = fraction;
+            else if (key == "updateproportion") config.update_proportion = fraction;
+            else if (key == "scanproportion") config.scan_proportion = fraction;
+            else config.insert_proportion = fraction;
+        } else if (key == "insertorder") {
+            if (value.kind != ConfigScalar::String || value.text != "hashed")
+                throw std::invalid_argument("official YCSB-E requires insertorder=hashed");
+        } else if (key == "scanlengthdistribution") {
+            if (value.kind != ConfigScalar::String || value.text != "uniform")
+                throw std::invalid_argument("official YCSB-E requires scanlengthdistribution=uniform");
         } else if (key == "data_port") {
             if(value.kind!=ConfigScalar::Number)throw std::invalid_argument("data_port expected number");
             const auto n=parse_unsigned(value.text,key);

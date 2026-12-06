@@ -177,6 +177,8 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
             while(phase.load(std::memory_order_acquire)<target)cooperative_yield();
         };
         auto& pending=writes[worker];
+        TransactionTrace outstanding_stream_txn;
+        bool stream_insert_reserved=false;
         bool active_attempt=false,arrived=false;
         try {
         index.prepare_thread(worker,scan_capacity);index.prepare_write_capacity(maxops);
@@ -186,9 +188,27 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         auto run_phase=[&] {
         for(std::size_t& i=cursor;!stopped && (timed || i<total);i+=count) {
             if(Clock::now()>=deadline)break;
+            const TransactionTrace* transaction=nullptr;
+            if(cfg.official_ycsb_e_stream) {
+                if(!cfg.official_ycsb_e_stream->next(worker,outstanding_stream_txn,deadline))break;
+                stream_insert_reserved=!outstanding_stream_txn.operations.empty() &&
+                    outstanding_stream_txn.operations.front().kind==OperationKind::Insert;
+                transaction=&outstanding_stream_txn;
+            } else transaction=&trace.transactions()[i%total];
+            const auto& txn=*transaction;
+            std::vector<detail::HierarchyRequest> streamed_plan;
+            std::vector<std::vector<detail::HierarchyRequest>> streamed_operation_plans;
+            if(cfg.official_ycsb_e_stream && cfg.protocol==PolicyProtocol::Hierarchy && !cfg.leaf_hierarchy && !cfg.separator_hierarchy && !conversions)
+                streamed_plan=detail::hierarchy_plan(txn,workload_bucket_width(trace.config()));
+            if(cfg.official_ycsb_e_stream && conversions) {
+                streamed_operation_plans.reserve(txn.operations.size());
+                for(const auto& op:txn.operations) {
+                    TransactionTrace one;one.operations.push_back(op);
+                    streamed_operation_plans.push_back(detail::hierarchy_plan(one,workload_bucket_width(trace.config())));
+                }
+            }
             ++m.logical_started;
             const auto logical_start=Clock::now();
-            const auto& txn=trace.transactions()[i%total];
             std::uint64_t age=0,retries=0;
             bool completed=false,hard=false,attempted=false;
             for(std::uint64_t attempt=0;attempt<cfg.max_attempts && !stopped;++attempt) {
@@ -301,7 +321,10 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                     !detail::covers_hierarchy_plan(leaf_plans[worker],leaf_checks[worker]))outcome=TxnResult::Conflict;
                             }
                         }
-                    }else if(!cfg.leaf_hierarchy && !cfg.separator_hierarchy)for(const auto& r:plans[i%total])if(!acquire(r.mode,r.range,r.kind))break;
+                    }else if(!cfg.leaf_hierarchy && !cfg.separator_hierarchy) {
+                        const auto& plan=cfg.official_ycsb_e_stream?streamed_plan:plans[i%total];
+                        for(const auto& r:plan)if(!acquire(r.mode,r.range,r.kind))break;
+                    }
                 }
                 std::size_t operation_index=0;
                 for(const auto& op:txn.operations) {
@@ -311,7 +334,12 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                         outcome=check(id).result;
                         if(outcome!=TxnResult::Ok)break;
                     }
-                    if(conversions && !runtime_buckets[worker].acquire_operation(op,operation_plans[i%total][operation_index],acquire))break;
+                    if(conversions) {
+                        const auto& operation_plan=cfg.official_ycsb_e_stream
+                            ? streamed_operation_plans[operation_index]
+                            : operation_plans[i%total][operation_index];
+                        if(!runtime_buckets[worker].acquire_operation(op,operation_plan,acquire))break;
+                    }
                     ++operation_index;
                     if(cfg.deneva_insert_behavior) {
                         auto& one=operation_txns[worker];one.operations[0]=op;
@@ -502,6 +530,10 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 // holder/victim run before this same logical txn retries.
                 cooperative_yield();
             }
+            if(cfg.official_ycsb_e_stream) {
+                cfg.official_ycsb_e_stream->complete(worker,txn,completed);
+                stream_insert_reserved=false;
+            }
             if(!attempted){--m.logical_started;break;}
             m.max_retries=std::max(m.max_retries,retries);
             if(completed)m.completed_retries+=retries;
@@ -529,7 +561,11 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         // Finite trace runs get the full transaction population after warm-up.
         if(!timed)cursor=worker;
         run_phase();
-        } catch(const std::exception&) {
+        } catch(...) {
+            if(stream_insert_reserved && cfg.official_ycsb_e_stream) {
+                try {cfg.official_ycsb_e_stream->complete(worker,outstanding_stream_txn,false);} catch(...) {}
+                stream_insert_reserved=false;
+            }
             ++s.index_errors;stopped=true;
             if(!arrived) {arrived=true;arrive(1);}
             if(warmup && phase.load()<2)arrive(2);

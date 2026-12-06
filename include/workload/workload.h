@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <chrono>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -43,6 +45,9 @@ struct WorkloadConfig {
     bool hierarchy_diagnostics{false};
     size_t tpcc_items_per_order{5};
     double zipf_theta{0.99};
+    // Official CoreWorkload proportions; YCSB-E uses 0/0/0.95/0.05.
+    double read_proportion{0.0}, update_proportion{0.0};
+    double scan_proportion{0.95}, insert_proportion{0.05};
     // auto uses scrambled Zipf for official E; E-skew defaults to hotspot.
     std::string request_distribution{"auto"};
     double hotspot_data_fraction{0.2};
@@ -142,6 +147,23 @@ private:
     WorkloadConfig config_{};
     std::vector<TransactionTrace> transactions_;
     size_t max_key_{0};
+};
+
+// Runtime official YCSB-E source. Insert key allocation advances only after
+// the caller reports that the transaction committed.
+class OfficialYcsbEStream {
+public:
+    explicit OfficialYcsbEStream(const WorkloadConfig&, std::size_t worker_count);
+    ~OfficialYcsbEStream();
+    OfficialYcsbEStream(OfficialYcsbEStream&&) noexcept;
+    OfficialYcsbEStream& operator=(OfficialYcsbEStream&&) noexcept;
+    OfficialYcsbEStream(const OfficialYcsbEStream&) = delete;
+    OfficialYcsbEStream& operator=(const OfficialYcsbEStream&) = delete;
+    bool next(std::size_t worker, TransactionTrace&, std::chrono::steady_clock::time_point deadline);
+    void complete(std::size_t worker, const TransactionTrace&, bool committed);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace rrl

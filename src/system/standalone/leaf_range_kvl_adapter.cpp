@@ -20,7 +20,7 @@
 using namespace rrl::leaf;
 using rrl::txnid_t;
 using Clock = std::chrono::steady_clock;
-
+namespace {
 struct Config {
     std::uint64_t keys = 2097152, trace_txns = 5000, ops = 1, width = 100, seed = 8;
     unsigned threads = 32, order = 128, max_attempts = 1000, wait_timeout_ms = 100;
@@ -35,6 +35,14 @@ struct Op {
 };
 using Trace = std::vector<std::vector<Op>>;
 
+std::vector<Op> convert_transaction(const rrl::TransactionTrace& source) {
+    std::vector<Op> operations;
+    operations.reserve(source.operations.size());
+    for(const auto& operation:source.operations)
+        operations.push_back({operation.kind==rrl::OperationKind::Insert,
+                              operation.key,operation.end_key,operation.value});
+    return operations;
+}
 Trace convert_trace(const rrl::WorkloadTrace& source) {
     Trace trace;
     trace.reserve(source.transactions().size());
@@ -72,7 +80,7 @@ struct Stats {
 };
 
 Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
-          std::atomic<std::uint64_t>& rid) {
+          std::atomic<std::uint64_t>& rid, rrl::OfficialYcsbEStream* stream) {
     std::atomic<unsigned> ready{0};
     std::atomic<bool> go{false};
     Clock::time_point deadline;
@@ -92,21 +100,32 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
         workers.emplace_back([&, id] {
             ++ready;
             while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            rrl::TransactionTrace outstanding_stream_txn;
+            bool stream_insert_reserved=false;
             try {
                 auto& s = local[id];
                 std::size_t pos = id;
                 std::vector<Entry> scan_rows;
                 while (Clock::now() < deadline) {
-                    const auto& ops = trace[pos];
+                    auto& streamed=outstanding_stream_txn;
+                    std::vector<Op> streamed_operations;
+                    const std::vector<Op>* operations=nullptr;
+                    if(stream) {
+                        if(!stream->next(id,streamed,deadline))break;
+                        stream_insert_reserved=!streamed.operations.empty() && streamed.operations.front().kind==rrl::OperationKind::Insert;
+                        streamed_operations=convert_transaction(streamed);
+                        operations=&streamed_operations;
+                    } else operations=&trace[pos];
+                    const auto& ops=*operations;
                     const auto rid_base = rid.fetch_add(ops.size(), std::memory_order_relaxed);
-                    bool done = false;
+                    bool done = false, committed = false;
                     for (unsigned attempt = 0; attempt < c.max_attempts; ++attempt) {
                         if (Clock::now() >= deadline) {
                             ++s.unfinished;
                             done = true;
                             break;
                         }
-                        auto tx = index.begin(ages[pos]);
+                        auto tx = index.begin(stream ? streamed.txn_id : ages[pos]);
                         ++s.attempts;
                         Status status = Status::Ok;
                         bool expired = false;
@@ -137,8 +156,8 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                             if (status != Status::Ok || expired) break;
                         }
                         if (status == Status::Ok && !expired && Clock::now() < deadline) {
-                            const auto committed = index.commit(*tx);
-                            if (committed == Status::Conflict) {
+                            const auto commit_status = index.commit(*tx);
+                            if (commit_status == Status::Conflict) {
                                 ++s.conflicts;
                                 if (Clock::now() >= deadline) {
                                     ++s.unfinished;
@@ -148,8 +167,9 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                                 std::this_thread::yield();
                                 continue;
                             }
-                            if (committed != Status::Ok)
+                            if (commit_status != Status::Ok)
                                 throw std::runtime_error("commit failed");
+                            committed = true;
                             if (Clock::now() < deadline) {
                                 ++s.commits;
                                 s.scans += scans;
@@ -178,11 +198,18 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                         }
                         std::this_thread::yield();
                     }
+                    if(stream) {
+                        stream->complete(id,streamed,committed);
+                        stream_insert_reserved=false;
+                    }
                     if (!done) ++s.exhausted;
                     pos += c.threads;
                     if (pos >= trace.size()) pos = id;
                 }
             } catch (...) {
+                if(stream_insert_reserved && stream) {
+                    try {stream->complete(id,outstanding_stream_txn,false);} catch(...) {}
+                }
                 exceptions[id] = std::current_exception();
             }
         });
@@ -213,11 +240,12 @@ void stats_json(const Stats& s) {
               << ",\"committed_scan_rows\":" << s.rows << ",\"checksum\":" << s.checksum
               << ",\"window_s\":" << s.elapsed << ",\"drain_s\":" << s.drain << "}";
 }
+}  // namespace
 
 int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
                                        const rrl::WorkloadConfig& workload,
                                        const rrl::PolicyRunConfig& policy,
-                                       std::size_t order) try {
+                                       std::size_t order, bool double_range, rrl::OfficialYcsbEStream* stream) try {
     Config c;
     c.keys = workload.key_count;
     c.trace_txns = workload.transaction_count;
@@ -239,11 +267,13 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     std::uint64_t trace_inserts = 0;
     for (const auto& tx : trace)
         for (const auto& op : tx) trace_inserts += op.insert;
-    const auto isolation = Isolation::Strict2PL;
-    const auto wait_policy = policy.wait_policy == rrl::WaitPolicy::WaitDie ? WaitPolicy::WaitDie :
-        policy.wait_policy == rrl::WaitPolicy::WoundWait ? WaitPolicy::WoundWait : WaitPolicy::NoWait;
-    Index index(c.order, isolation, wait_policy,
-                std::chrono::milliseconds(c.wait_timeout_ms));
+    const auto isolation = leaf::Isolation::Strict2PL;
+    const auto wait_policy = policy.wait_policy == rrl::WaitPolicy::WaitDie ? leaf::WaitPolicy::WaitDie :
+        policy.wait_policy == rrl::WaitPolicy::WoundWait ? leaf::WaitPolicy::WoundWait : leaf::WaitPolicy::NoWait;
+    leaf::Index index(c.order, isolation, wait_policy,
+                      std::chrono::milliseconds(c.wait_timeout_ms),
+                      double_range ? leaf::Granularity::Double
+                                   : leaf::Granularity::Single);
     const auto load_start = Clock::now();
     for (std::uint64_t first = 0; first < c.keys; first += 4096) {
         auto tx = index.begin();
@@ -258,26 +288,30 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     if (!index.validate() || index.size() != c.keys)
         throw std::runtime_error("initial validation failed");
     std::atomic<std::uint64_t> rid{c.keys + 1};
-    auto warm = run(index, trace, c, c.warmup, rid);
+    auto warm = run(index, trace, c, c.warmup, rid, stream);
     const auto warm_size = index.size();
     if (!index.validate() || warm_size != c.keys + warm.inserts + warm.late_inserts ||
         index.metrics().live_leaf_locks != 0)
         throw std::runtime_error("warmup validation/accounting failed");
     auto before = index.metrics();
-    auto measure = run(index, trace, c, c.duration, rid);
+    auto measure = run(index, trace, c, c.duration, rid, stream);
     const auto final_size = index.size();
     auto after = index.metrics();
     if (!index.validate() || final_size != warm_size + measure.inserts + measure.late_inserts ||
         after.live_leaf_locks != 0)
         throw std::runtime_error("measurement validation/accounting failed");
+    const char* algorithm = double_range ? "deneva-double-range-lock"
+                                         : "deneva-single-range-lock";
     std::cout << std::setprecision(12)
-              << "{\"algorithm\":\"leaf-range-kvl\",\"isolation\":\"strict-2pl\""
+              << "{\"algorithm\":\"" << algorithm << "\",\"isolation\":\"strict-2pl\""
               << ",\"wait_policy\":\"" << c.wait_policy << "\",\"theta\":" << c.theta
               << ",\"keys\":" << c.keys << ",\"threads\":" << c.threads
-              << ",\"trace_txns\":" << c.trace_txns << ",\"ops_per_txn\":1"
+              << ",\"configured_txns\":" << c.trace_txns
+              << ",\"transaction_source\":\"" << (stream ? "generated-stream" : "finite-trace") << "\""
+              << ",\"ops_per_txn\":1"
               << ",\"range_length\":" << c.width << ",\"seed\":" << c.seed
-              << ",\"order\":" << c.order << ",\"trace_inserts\":" << trace_inserts
-              << ",\"trace_operations\":" << c.trace_txns << ",\"load_s\":" << load_s
+              << ",\"order\":" << c.order << ",\"finite_trace_insert_sample\":" << trace_inserts
+              << ",\"finite_trace_operation_sample\":" << c.trace_txns << ",\"load_s\":" << load_s
               << ",\"after_warmup_size\":" << warm_size << ",\"final_size\":" << final_size
               << ",\"height\":" << index.height() << ",\"valid\":true,\"warmup\":";
     stats_json(warm);
@@ -290,6 +324,9 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
               << ",\"key_acquires\":" << after.key_acquires - before.key_acquires
               << ",\"key_conflicts\":" << after.key_conflicts - before.key_conflicts
               << ",\"key_waits\":" << after.key_waits - before.key_waits
+              << ",\"row_s_acquires\":" << after.row_s_acquires - before.row_s_acquires
+              << ",\"row_x_acquires\":" << after.row_x_acquires - before.row_x_acquires
+              << ",\"row_conflicts\":" << after.row_conflicts - before.row_conflicts
               << ",\"wounds\":" << after.wounds - before.wounds
               << ",\"validation_aborts\":" << after.validation_aborts - before.validation_aborts
               << ",\"splits\":" << after.splits - before.splits << "}}\n";

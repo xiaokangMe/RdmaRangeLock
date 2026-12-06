@@ -13,11 +13,13 @@ namespace rrl::system::standalone {
 struct IntegrationOptions {
     std::size_t citron_tree_height{0},citron_k{2},citron_m{4},citron_wait_us{50};
     std::size_t rolex_epsilon{32},rolex_segment_keys{2048},rolex_arena_leaves{0},rolex_hugepages{0};
+    std::size_t griffin_queue{8192},griffin_sync_limit{64};
     std::map<std::string,std::size_t*> fields() {
         return {{"citron_tree_height",&citron_tree_height},{"citron_k",&citron_k},
             {"citron_m",&citron_m},{"citron_wait_us",&citron_wait_us},
             {"rolex_epsilon",&rolex_epsilon},{"rolex_segment_keys",&rolex_segment_keys},
-            {"rolex_arena_leaves",&rolex_arena_leaves},{"rolex_hugepages",&rolex_hugepages}};
+            {"rolex_arena_leaves",&rolex_arena_leaves},{"rolex_hugepages",&rolex_hugepages},
+            {"griffin_queue",&griffin_queue},{"griffin_sync_limit",&griffin_sync_limit}};
     }
 };
 

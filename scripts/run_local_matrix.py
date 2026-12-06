@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Run the local YCSB-A/E/E-skew matrix only.
+"""Run a local YCSB-A/E/E-skew matrix.
 
-The runner is invoked once per case; no RDMA service or coordinator is started.
-Profiles combine Zipf theta values with E-skew hotspot data/operation fractions.
+All case settings live in make_matrix_config(); run this file without CLI
+arguments to execute the declared matrix. The runner is invoked once per case;
+no RDMA service or coordinator is started.
 """
 from __future__ import annotations
 
@@ -16,36 +17,40 @@ from pathlib import Path
 import subprocess
 
 LOCAL_PROTOCOLS = (
-    "record-2pl",
-    "gap-lock",
-    "next-key",
-    "prior-key",
     "lomet-krl",
     "graefe-modes",
-    "hierarchical",
-    "exact-range",
+    "precision-lock",
 )
-ADAPTER_PROTOCOLS = ("aries-kvl", "leaf-range-kvl")
+ADAPTER_PROTOCOLS = (
+    "aries-kvl",
+    "deneva-single-range-lock",
+    "deneva-double-range-lock",
+)
 WAIT_POLICIES = ("no-wait", "wait-die", "wound-wait")
 WORKLOADS = ("ycsb-a", "ycsb-e", "ycsb-e-skew")
 
 
 def make_matrix_config() -> dict:
-    """唯一的默认矩阵配置；直接编辑这里即可改变默认实验。
+    """唯一的默认矩阵配置；直接编辑这里即可改变实验，运行时不带 CLI 参数。
 
-    Zipf theta 用于 YCSB-A/E；request_distribution=auto 时，YCSB-E-skew
-    使用下面的热点数据/请求比例。列表会做笛卡尔积。
+    官方 YCSB-E 主协议矩阵：precision-lock、aries-kvl、lomet-krl、
+    graefe-modes、deneva-single-range-lock、deneva-double-range-lock。
+    theta 0..1.5，线程 1..64，实验口径固定为 10 秒预热 + 10 秒测量。
     """
     return {
+        "name": "main-workloade-theta-thread-matrix",
+        "build": "build-modular",
+        "output": "experiments/results/main-workloade-theta-thread-matrix.csv",
+        "log_dir": "experiments/logs/main-workloade-theta-thread-matrix",
         "duration": 10,
         "warmup": 10,
-        # Deneva config.h: SYNTH_TABLE_SIZE = 2^21.
-        "keys": 2_097_152,
-        "txns": 5000,
+        "keys": 10_000,
+        "txns": 10_000,
         "ops": 10,
-        "threads": 32,
+        "threads": [1, 2, 4, 6, 8, 16, 32, 64],
         "seed": 8,
         "order": 128,
+        "leaf_keys": [],
         "tpcc_items": 5,
         "max_attempts": 1000,
         "wait_timeout_ms": 5000,
@@ -53,14 +58,23 @@ def make_matrix_config() -> dict:
         "zipf_values": [0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5],
         "hotspot_data_fractions": [0.2],
         "hotspot_opn_fractions": [0.8],
-        "workloads": list(WORKLOADS),
-        "protocols": list(LOCAL_PROTOCOLS),
-        "wait_policies": list(WAIT_POLICIES),
-        "ranges": [8, 32, 128],
+        "workloads": ["ycsb-e"],
+        "protocols": [
+            "precision-lock",
+            "aries-kvl",
+            "lomet-krl",
+            "graefe-modes",
+            "deneva-single-range-lock",
+            "deneva-double-range-lock",
+        ],
+        "wait_policies": ["no-wait"],
+        "ranges": [100],
         "buckets": [64],
         "default_bucket": 64,
-        "request_distribution": "auto",
+        "request_distribution": "zipfian",
         "ycsb_unique_keys": 1,
+        "key_lock_table": "generic",
+        "precision_lock_table": "generic",
     }
 
 
@@ -127,7 +141,8 @@ def csv_row(output: str) -> dict[str, str]:
             "throughput_attempt_txn_s": str(attempts / float(measurement["window_s"])),
             "trace_zipf_theta": str(result.get("theta", "")),
             "trace_key_count": str(result.get("keys", "")),
-            "trace_transaction_count": str(result.get("trace_txns", "")),
+            "trace_transaction_source": str(result.get("transaction_source", "finite-trace")),
+            "trace_transaction_count": "" if result.get("transaction_source") == "generated-stream" else str(result.get("configured_txns", "")),
             "trace_operations_per_transaction": "1",
             "trace_range_length": str(result.get("range_length", "")),
             "trace_seed": str(result.get("seed", "")),
@@ -158,37 +173,54 @@ def cases(args: argparse.Namespace):
                 for protocol in args.protocols:
                     widths = args.buckets if protocol == "hierarchical" else (args.default_bucket,)
                     protocol_policies = ("protocol-default",) if protocol in ("none", "citron", "aries-kvl") else policies
-                    for bucket, wait_policy in itertools.product(widths, protocol_policies):
-                        if protocol in ADAPTER_PROTOCOLS and workload != "ycsb-e":
-                            continue
-                        yield {
-                            "profile": profile,
-                            "zipf": theta,
-                            "hotspot_data_fraction": data_fraction,
-                            "hotspot_opn_fraction": opn_fraction,
-                            "workload": workload,
-                            "range": range_length,
-                            "cc": protocol,
-                            "bucket": bucket,
-                            "wait_policy": wait_policy,
-                        }
+                    for leaf in (args.leaf_keys or [None]):
+                        order = leaf + 1 if leaf is not None else args.order
+                        for bucket, wait_policy in itertools.product(widths, protocol_policies):
+                            if protocol in ADAPTER_PROTOCOLS and workload != "ycsb-e":
+                                continue
+                            yield {
+                                "profile": profile,
+                                "zipf": theta,
+                                "hotspot_data_fraction": data_fraction,
+                                "hotspot_opn_fraction": opn_fraction,
+                                "workload": workload,
+                                "range": range_length,
+                                "cc": protocol,
+                                "bucket": bucket,
+                                "wait_policy": wait_policy,
+                                "leaf_keys": leaf,
+                                "order": order,
+                            }
 
 
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     defaults = make_matrix_config()
+    def resolve_path(value):
+        if value is None:
+            return None
+        path = Path(value)
+        return path if path.is_absolute() else root / path
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, default=root / "build-shared")
-    parser.add_argument("--output", type=Path, default=None, help="result CSV; default experiments/results/local-ycsb-<timestamp>.csv")
-    parser.add_argument("--log-dir", type=Path, default=None, help="per-case stdout/stderr directory")
+    parser.add_argument("--build", type=Path, default=resolve_path(defaults.get("build", "build-shared")))
+    parser.add_argument("--output", type=Path, default=resolve_path(defaults.get("output")),
+                        help="result CSV; default experiments/results/local-ycsb-<timestamp>.csv")
+    parser.add_argument("--log-dir", type=Path, default=resolve_path(defaults.get("log_dir")),
+                        help="per-case stdout/stderr directory")
     parser.add_argument("--duration", type=int, default=defaults["duration"])
     parser.add_argument("--warmup", type=int, default=defaults["warmup"])
     parser.add_argument("--keys", type=int, default=defaults["keys"])
     parser.add_argument("--txns", type=int, default=defaults["txns"])
     parser.add_argument("--ops", type=int, default=defaults["ops"])
-    parser.add_argument("--threads", type=int, default=defaults["threads"])
+    default_threads = defaults["threads"]
+    if isinstance(default_threads, int):
+        default_threads = [default_threads]
+    default_threads = [int(value) for value in default_threads]
+    parser.add_argument("--threads", nargs="+", type=int, default=default_threads)
     parser.add_argument("--seed", type=int, default=defaults["seed"])
     parser.add_argument("--order", type=int, default=defaults["order"])
+    parser.add_argument("--leaf-keys", nargs="+", type=int, default=defaults.get("leaf_keys", []),
+                        help="B+tree leaf keys per page; order becomes leaf_keys + 1")
     parser.add_argument("--tpcc-items", type=int, default=defaults["tpcc_items"])
     parser.add_argument("--max-attempts", type=int, default=defaults["max_attempts"])
     parser.add_argument("--wait-timeout-ms", type=int, default=defaults["wait_timeout_ms"])
@@ -204,26 +236,32 @@ def main() -> int:
     parser.add_argument("--default-bucket", type=int, default=defaults["default_bucket"])
     parser.add_argument("--request-distribution", choices=("auto", "uniform", "zipfian", "hotspot"), default=defaults["request_distribution"])
     parser.add_argument("--ycsb-unique-keys", type=int, choices=(0, 1), default=defaults["ycsb_unique_keys"])
-    parser.add_argument("--key-lock-table", choices=("auto", "generic", "compact"), default="auto",
+    parser.add_argument("--key-lock-table", choices=("auto", "generic", "compact"),
+                        default=defaults.get("key_lock_table", "auto"),
                         help="physical key-range lock table; generic keeps next-key/Lomet/Graefe comparable")
+    parser.add_argument("--precision-lock-table", choices=("auto", "generic", "compact"),
+                        default=defaults.get("precision_lock_table", "generic"),
+                        help="precision-lock table layout; generic keeps it comparable with the other protocols")
     parser.add_argument("--dry-run", action="store_true", help="print case count and commands without starting the runner")
     parser.add_argument("--resume", type=Path, default=None,
                         help="resume an existing CSV; every recorded matrix_case is skipped")
     parser.add_argument("--stop-on-error", action="store_true",
                         help="stop at the first failed case instead of recording it and continuing")
     args = parser.parse_args()
-    if args.threads < 1:
+    if any(value < 1 for value in args.threads):
         raise SystemExit("threads must be positive")
-    if args.duration < 10 or args.warmup < 0:
-        raise SystemExit("duration must be >=10 seconds and warmup nonnegative")
+    if args.duration < 0 or (args.duration != 0 and args.duration < 10) or args.warmup < 0:
+        raise SystemExit("duration must be 0 (fixed trace) or >=10 seconds, and warmup nonnegative")
     if any(value < 1 for value in (*args.ranges, *args.buckets, args.default_bucket)):
         raise SystemExit("ranges and bucket widths must be positive")
     if any(value < 1 for value in (args.keys, args.txns, args.ops, args.order, args.max_attempts, args.wait_timeout_ms, args.lock_budget)):
         raise SystemExit("sizes and budgets must be positive")
+    if any(value < 1 for value in args.leaf_keys):
+        raise SystemExit("leaf keys must be positive")
     if args.protocols == [] or args.workloads == []:
         raise SystemExit("protocols and workloads must not be empty")
 
-    binary = args.build / "rrl_workload_runner"
+    binary = resolve_path(args.build) / "rrl_workload_runner"
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     if args.resume:
         output = args.resume if args.resume.is_absolute() else root / args.resume
@@ -232,7 +270,7 @@ def main() -> int:
     else:
         output = args.output or root / "experiments" / "results" / f"local-ycsb-{stamp}.csv"
         log_dir = args.log_dir or root / "experiments" / "logs" / f"local-ycsb-{stamp}"
-    plan = list(cases(args))
+    plan = [(threads, case) for threads in args.threads for case in cases(args)]
     print(f"cases={len(plan)} threads={args.threads} execution_mode=threads coroutines=1")
     print(f"zipf_values={args.zipf_values} hotspot_data={args.hotspot_data_fractions} hotspot_ops={args.hotspot_opn_fractions}")
     if args.dry_run:
@@ -249,6 +287,8 @@ def main() -> int:
         "execution_mode": "threads",
         "coroutines": 1,
         "seed": args.seed,
+        "order": args.order,
+        "leaf_keys": args.leaf_keys,
         "duration_seconds": args.duration,
         "warmup_seconds": args.warmup,
         "zipf_values": args.zipf_values,
@@ -258,6 +298,7 @@ def main() -> int:
         "protocols": args.protocols,
         "wait_policies": args.wait_policies,
         "key_lock_table": args.key_lock_table,
+        "precision_lock_table": args.precision_lock_table,
         "ranges": args.ranges,
         "buckets": args.buckets,
         "request_distribution": args.request_distribution,
@@ -286,7 +327,19 @@ def main() -> int:
             writer = csv.DictWriter(handle, fieldnames=fields)
             writer.writeheader()
             writer.writerows(rows)
-    for number, case in enumerate(plan, 1):
+    def case_fields(case, number):
+        return {
+            "matrix_profile": case["profile"],
+            "matrix_zipf": str(case["zipf"]),
+            "matrix_hotspot_data_fraction": str(case["hotspot_data_fraction"]),
+            "matrix_hotspot_opn_fraction": str(case["hotspot_opn_fraction"]),
+            "matrix_bucket": str(case["bucket"]),
+            "matrix_wait_policy": case["wait_policy"],
+            "matrix_case": str(number),
+            "matrix_leaf_keys": "" if case["leaf_keys"] is None else str(case["leaf_keys"]),
+            "matrix_order": str(case["order"]),
+        }
+    for number, (threads, case) in enumerate(plan, 1):
         if number in recorded_cases:
             print(f"{number}/{len(plan)} skipped-existing", flush=True)
             continue
@@ -294,11 +347,11 @@ def main() -> int:
             str(binary), "--index", "v2", "--cc", case["cc"], "--workload", case["workload"],
             "--keys", str(args.keys), "--txns", str(args.txns), "--ops", str(args.ops),
             "--ycsb-unique-keys", str(args.ycsb_unique_keys), "--range", str(case["range"]),
-            "--threads", str(args.threads), "--seed", str(args.seed), "--zipf", str(case["zipf"]),
+            "--threads", str(threads), "--seed", str(args.seed), "--zipf", str(case["zipf"]),
             "--request-distribution", args.request_distribution,
             "--hotspot-data-fraction", str(case["hotspot_data_fraction"]),
             "--hotspot-opn-fraction", str(case["hotspot_opn_fraction"]),
-            "--bucket", str(case["bucket"]), "--items", str(args.tpcc_items), "--order", str(args.order),
+            "--bucket", str(case["bucket"]), "--items", str(args.tpcc_items), "--order", str(case["order"]),
             "--duration", str(args.duration), "--warmup", str(args.warmup), "--format", "csv",
             "--execution-mode", "threads", "--coroutines", "1",
         ]
@@ -307,7 +360,10 @@ def main() -> int:
                         "--wait-timeout-ms", str(args.wait_timeout_ms), "--lock-budget", str(args.lock_budget)]
         if case["cc"] in ("next-key", "gap-lock", "prior-key", "lomet-krl", "graefe-modes"):
             command += ["--key-lock-table", args.key_lock_table]
-        label = f"{number:04d}-{case['workload']}-{case['cc']}-{case['profile']}-b{case['bucket']}-{case['wait_policy']}"
+        if case["cc"] == "precision-lock":
+            command += ["--precision-lock-table", args.precision_lock_table]
+        leaf_label = "" if case["leaf_keys"] is None else f"-l{case['leaf_keys']}"
+        label = f"{number:04d}-{case['workload']}-{case['cc']}-{case['profile']}{leaf_label}-t{threads}-b{case['bucket']}-{case['wait_policy']}"
         try:
             completed = subprocess.run(command, cwd=root, text=True, capture_output=True, check=True)
             row = csv_row(completed.stdout)
@@ -320,12 +376,7 @@ def main() -> int:
                 "matrix_status": "failed",
                 "matrix_error": f"exit={error.returncode}: {stderr[-1000:]}",
             }
-            row.update({"matrix_status": "complete", "matrix_error": "",
-                    "matrix_profile": case["profile"], "matrix_zipf": str(case["zipf"]),
-                        "matrix_hotspot_data_fraction": str(case["hotspot_data_fraction"]),
-                        "matrix_hotspot_opn_fraction": str(case["hotspot_opn_fraction"]),
-                        "matrix_bucket": str(case["bucket"]), "matrix_wait_policy": case["wait_policy"],
-                        "matrix_case": str(number)})
+            row.update(case_fields(case, number))
             rows.append(row)
             save_rows()
             print(f"{number}/{len(plan)} FAILED {label}", flush=True)
@@ -342,12 +393,8 @@ def main() -> int:
             row = {
                 "matrix_status": "failed",
                 "matrix_error": f"{type(error).__name__}: {error}",
-                "matrix_profile": case["profile"], "matrix_zipf": str(case["zipf"]),
-                "matrix_hotspot_data_fraction": str(case["hotspot_data_fraction"]),
-                "matrix_hotspot_opn_fraction": str(case["hotspot_opn_fraction"]),
-                "matrix_bucket": str(case["bucket"]), "matrix_wait_policy": case["wait_policy"],
-                "matrix_case": str(number),
             }
+            row.update(case_fields(case, number))
             rows.append(row)
             save_rows()
             print(f"{number}/{len(plan)} FAILED {label}", flush=True)
@@ -356,11 +403,8 @@ def main() -> int:
             continue
         (log_dir / f"{label}.stdout").write_text(completed.stdout)
         (log_dir / f"{label}.stderr").write_text(completed.stderr)
-        row.update({"matrix_status": "complete", "matrix_error": "", "matrix_profile": case["profile"], "matrix_zipf": str(case["zipf"]),
-                    "matrix_hotspot_data_fraction": str(case["hotspot_data_fraction"]),
-                    "matrix_hotspot_opn_fraction": str(case["hotspot_opn_fraction"]),
-                    "matrix_bucket": str(case["bucket"]), "matrix_wait_policy": case["wait_policy"],
-                    "matrix_case": str(number)})
+        row.update({"matrix_status": "complete", "matrix_error": ""})
+        row.update(case_fields(case, number))
         rows.append(row)
         save_rows()
         print(f"{number}/{len(plan)} {label}", flush=True)

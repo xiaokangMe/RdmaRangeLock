@@ -549,6 +549,11 @@ target_link_libraries(rrl_aries_kvl_test PRIVATE rrl_aries_kvl)
 add_test(NAME rrl_aries_kvl_test COMMAND rrl_aries_kvl_test)
 set_tests_properties(rrl_aries_kvl_test PROPERTIES TIMEOUT 90)
 
+# Kimura/Graefe/Kuno ADMS 2012 Figure 3 pilot: ARIES/KVL, Lomet KRL, Graefe.
+add_executable(rrl_kimura_range_runner benchmarks/kimura_range_runner.cpp)
+target_link_libraries(rrl_kimura_range_runner PRIVATE rrl_txn rrl_storage rrl_index_latch rrl_lock rrl_aries_kvl)
+target_compile_options(rrl_kimura_range_runner PRIVATE -Wall -Wextra -Wpedantic)
+
 # Leaf-granularity range-lock KVL implementation (pgm_deneva_backup port).
 add_library(rrl_leaf_range_kvl STATIC src/concurrency_control/leaf_range_kvl/leaf_range_kvl.cpp)
 target_include_directories(rrl_leaf_range_kvl PUBLIC ${CMAKE_SOURCE_DIR}/include)

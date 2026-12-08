@@ -305,8 +305,17 @@ static int run(int argc, char** argv) {
             }
             rdma_failure=locks.last_failure(); rdma_failure_shard=locks.last_failure_shard();
         } else {
-            LockManager locks; locks.set_bucket_width(workload_bucket_width(config));
-            stats = run_policy_workload(*index,locks,trace,policy);
+            if (policy.named_fast_locks &&
+                (policy.protocol == PolicyProtocol::LometKrl ||
+                 policy.protocol == PolicyProtocol::GraefeModes)) {
+                NamedFastLockManager locks;
+                locks.set_bucket_width(workload_bucket_width(config));
+                locks.set_named_sharding(true);
+                stats = run_policy_workload(*index, locks, trace, policy);
+            } else {
+                LockManager locks; locks.set_bucket_width(workload_bucket_width(config));
+                stats = run_policy_workload(*index,locks,trace,policy);
+            }
         }
     } else if (cc == "record-2pl") {
         LockManager locks; stats = run_record_2pl(*index, locks, trace, config.threads);

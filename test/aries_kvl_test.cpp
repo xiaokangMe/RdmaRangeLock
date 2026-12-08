@@ -319,10 +319,29 @@ void concurrent_repeatable_scans() {
     require(index.size()==committed_rows+2 && index.validate(),"mixed reader/writer structure and count");
     require(index.metrics().live_lock_names==0 && index.metrics().max_page_latches<=2,"mixed cleanup and latch bound");
 }
+void update_existing_value() {
+    Index index(8,false,500ms);
+    const std::vector<Entry> initial{{10,1,1},{20,2,2},{30,3,3}};
+    index.load(initial);
+    auto tx=index.begin();
+    ok(index.update(*tx,{20,2,42}));
+    require(index.held_key(*tx,20)==LockMode::X,"update takes KVL X on the existing key");
+    require(index.size()==initial.size(),"update does not add a RID");
+    Entry row;ok(index.fetch(*tx,20,Start::Equal,row));
+    require(row.rid==2 && row.value==42,"update changes value in place");
+    ok(index.abort(*tx));
+    require(index.inspect()==initial && index.validate(),"update undo restores the before-image");
+    auto missing=index.begin();
+    require(index.update(*missing,{20,99,7})==Status::NotFound,"update of missing RID is NotFound");
+    require(index.update(*missing,{25,3,7})==Status::NotFound,"update of missing key is NotFound");
+    ok(index.abort(*missing));
+    require(index.inspect()==initial&&index.validate(),"failed updates leave the tree unchanged");
+}
 int main() {
     try {
         for(const auto& test:std::vector<std::pair<const char*,void(*)()>>{
-            {"basic_and_undo",basic_and_undo},{"root_copy_split",root_split_copies_then_splits_child},
+            {"basic_and_undo",basic_and_undo},{"update_value",update_existing_value},
+            {"root_copy_split",root_split_copies_then_splits_child},
             {"duplicate_cursor",duplicate_cursor},
             {"figure1_modes_eof",figure1_modes_and_eof},{"compatible_inserters",compatible_inserters},{"replication",replication_interleaving},
             {"figure4",figure4_reposition},{"delete_wait_abort",delete_wait_and_abort},

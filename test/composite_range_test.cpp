@@ -203,6 +203,170 @@ void graefe_examples(BTreeIndex& tree, IRangeLockManager& locks) {
     clear(locks);
 }
 
+void named_shard_examples() {
+    constexpr txnid_t a = 61001, b = 61002;
+    BTreeLatch tree;
+    require(tree.init(4) == RCOK, "named tree init");
+    std::uint64_t value = 1;
+    require(tree.insert(10, &value) == RCOK, "named seed 10");
+    require(tree.insert(1000, &value) == RCOK, "named seed 1000");
+
+    LockManager locks;
+    locks.set_bucket_width(64);
+    locks.set_named_sharding(true);
+    locks.reset_shard_diagnostics();
+
+    // Lomet KRL is named by its upper boundary: the next key 1000.
+    const auto read = plan(tree, PolicyProtocol::LometKrl, {OperationKind::Read, 500, 0, 0});
+    require(read.size() == 1 && read[0].range.has_name && read[0].range.name_key == 1000,
+            "Lomet named read KRL");
+    const auto hits = locks.shard_hits();
+    const auto acquires = locks.shard_mutex_acquires();
+    require(acquire(locks, a, read) == RCOK, "named Lomet read");
+    require(locks.shard_hits() == hits + 1 && locks.shard_mutex_acquires() == acquires + 1,
+            "named read hits exactly one shard");
+
+    // Lomet insert intention ranges keep their unnamed all-shard path so a
+    // later named scan cannot miss them across a split.
+    const auto insert = plan(tree, PolicyProtocol::LometKrl, {OperationKind::Insert, 500, 0, 1});
+    require(insert.size() == 2 && !insert[0].range.has_name && !insert[1].range.has_name,
+            "Lomet insert remains full-shard");
+    require(acquire(locks, b, insert) == AbortConflict, "scan blocks gap insert");
+    require(locks.unlock_all(b) == RCOK && locks.unlock_all(a) == RCOK, "scan cleanup");
+    require(acquire(locks, b, insert) == RCOK, "insert before scan");
+    require(acquire(locks, a, read) == AbortConflict, "insert blocks later named scan");
+    require(locks.unlock_all(a) == RCOK && locks.unlock_all(b) == RCOK, "insert cleanup");
+
+    // Tail KRL falls back to the predecessor key.
+    const auto tail = plan(tree, PolicyProtocol::LometKrl,
+        {OperationKind::RangeRead, 2000, 3000, 0});
+    require(tail.size() == 1 && tail[0].range.has_name && tail[0].range.name_key == 1000,
+            "tail KRL named by predecessor");
+    const auto tail_insert = plan(tree, PolicyProtocol::LometKrl,
+        {OperationKind::Insert, 2500, 0, 1});
+    require(acquire(locks, a, tail) == RCOK, "tail scan");
+    require(acquire(locks, b, tail_insert) == AbortConflict, "tail scan blocks insert");
+    require(locks.unlock_all(b) == RCOK && locks.unlock_all(a) == RCOK, "tail cleanup");
+    require(acquire(locks, b, tail_insert) == RCOK, "tail insert before scan");
+    require(acquire(locks, a, tail) == AbortConflict, "tail insert blocks named scan");
+    require(locks.unlock_all(a) == RCOK && locks.unlock_all(b) == RCOK, "tail insert cleanup");
+
+    // Graefe units are anchored on the lower boundary, so all modes are named.
+    const auto graefe_read = plan(tree, PolicyProtocol::GraefeModes,
+        {OperationKind::Read, 500, 0, 0});
+    const auto graefe_insert = plan(tree, PolicyProtocol::GraefeModes,
+        {OperationKind::Insert, 500, 0, 1});
+    require(graefe_read.size() == 1 && graefe_read[0].range.has_name &&
+            graefe_read[0].range.name_key == 10, "Graefe named gap read");
+    require(graefe_insert.size() == 2 && graefe_insert[0].range.has_name &&
+            graefe_insert[0].range.name_key == 10 &&
+            graefe_insert[1].range.name_key == 500, "Graefe named insert");
+    require(acquire(locks, a, graefe_read) == RCOK, "Graefe named scan");
+    require(acquire(locks, b, graefe_insert) == AbortConflict, "Graefe scan blocks insert");
+    require(locks.unlock_all(b) == RCOK && locks.unlock_all(a) == RCOK, "Graefe cleanup");
+    require(acquire(locks, b, graefe_insert) == RCOK, "Graefe insert before scan");
+    require(acquire(locks, a, graefe_read) == AbortConflict, "Graefe insert blocks named scan");
+    require(locks.unlock_all(a) == RCOK && locks.unlock_all(b) == RCOK, "Graefe insert cleanup");
+
+    // Predicate/exact-range requests stay unnamed and keep the old sharding.
+    const auto named_hits = locks.shard_hits();
+    const auto named_acquires = locks.shard_mutex_acquires();
+    require(locks.lock(a, LockMode::S, KeyRangeEnt::half_open(0, 1000),
+                       LockKind::Predicate) == RCOK, "unnamed predicate");
+    require(locks.shard_hits() == named_hits, "predicate is not named");
+    require(locks.shard_mutex_acquires() > named_acquires + 1, "predicate spans shards");
+    require(locks.unlock_all(a) == RCOK, "predicate cleanup");
+
+    // A new key splits one KRL into two; the plan must name both new units.
+    BTreeLatch split;
+    require(split.init(4) == RCOK, "split tree init");
+    require(split.insert(10, &value) == RCOK && split.insert(30, &value) == RCOK, "split seed");
+    const auto before = plan(split, PolicyProtocol::LometKrl,
+        {OperationKind::RangeRead, 10, 30, 0});
+    require(before.size() == 2 && before.back().range.name_key == 30,
+            "pre-split KRL named by 30");
+    require(split.insert(20, &value) == RCOK, "split insert 20");
+    const auto after = plan(split, PolicyProtocol::LometKrl,
+        {OperationKind::RangeRead, 10, 30, 0});
+    require(after.size() == 3 && after[1].range.name_key == 20 &&
+            after[2].range.name_key == 30, "post-split KRL names");
+}
+
+void named_fast_path_examples() {
+    constexpr txnid_t a = 61001, b = 61002;
+    BTreeLatch tree;
+    require(tree.init(4) == RCOK, "fast tree init");
+    std::uint64_t value = 1;
+    for (const idx_key_t key : {10ULL, 1000ULL, 2000ULL})
+        require(tree.insert(key, &value) == RCOK, "fast seed key");
+
+    // Lomet scan [10,2000) produces three named KRLs in two shards.
+    auto lomet_scan = plan(tree, PolicyProtocol::LometKrl,
+        {OperationKind::RangeRead, 10, 2000, 0});
+    std::vector<KeyRangeEnt> lomet_ranges;
+    for (const auto& request : lomet_scan) {
+        require(request.mode == LockMode::LometS_N, "Lomet scan mode");
+        lomet_ranges.push_back(request.range);
+    }
+    require(lomet_ranges.size() == 3, "Lomet batch ranges");
+
+    NamedFastLockManager lomet;
+    lomet.set_bucket_width(64);
+    lomet.set_named_sharding(true);
+    lomet.reset_shard_diagnostics();
+    require(lomet.lock_batch(a, LockMode::LometS_N, lomet_ranges,
+                             LockKind::LometKeyRange) == RCOK, "Lomet named batch");
+    require(lomet.named_lock_calls() == 3, "named lock calls");
+    require(lomet.named_shard_mutex_acquires() == 2, "named shard mutexes");
+    require(lomet.get_lock_count(a) == 3, "named holders published");
+
+    const auto insert = plan(tree, PolicyProtocol::LometKrl,
+        {OperationKind::Insert, 500, 0, 1});
+    require(acquire(lomet, b, insert) == AbortConflict, "named scan blocks insert");
+    require(lomet.unlock_all(b) == RCOK && lomet.unlock_all(a) == RCOK,
+            "named batch cleanup");
+    require(lomet.get_lock_count() == 0, "named holders released");
+    require(acquire(lomet, b, insert) == RCOK, "insert before named batch");
+    require(lomet.lock_batch(a, LockMode::LometS_N, lomet_ranges,
+                             LockKind::LometKeyRange) == AbortConflict,
+            "insert blocks named batch");
+    require(lomet.unlock_all(a) == RCOK && lomet.unlock_all(b) == RCOK,
+            "insert-before-batch cleanup");
+    const std::vector<KeyRangeEnt> empty;
+    require(lomet.lock_batch(a, LockMode::LometS_N, empty,
+                             LockKind::LometKeyRange) == RCOK, "empty named batch");
+
+    // Graefe units are anchored on the lower key; insert NX is named too.
+    auto graefe_scan = plan(tree, PolicyProtocol::GraefeModes,
+        {OperationKind::RangeRead, 10, 2000, 0});
+    std::vector<KeyRangeEnt> graefe_ranges;
+    for (const auto& request : graefe_scan) {
+        require(request.mode == LockMode::GraefeS, "Graefe scan mode");
+        graefe_ranges.push_back(request.range);
+    }
+    require(graefe_ranges.size() == 2, "Graefe batch ranges");
+    NamedFastLockManager graefe;
+    graefe.set_bucket_width(64);
+    graefe.set_named_sharding(true);
+    graefe.reset_shard_diagnostics();
+    require(graefe.lock_batch(a, LockMode::GraefeS, graefe_ranges,
+                              LockKind::GraefeKeyRange) == RCOK, "Graefe named batch");
+    require(graefe.named_shard_mutex_acquires() == 2, "Graefe named shards");
+    const auto graefe_insert = plan(tree, PolicyProtocol::GraefeModes,
+        {OperationKind::Insert, 500, 0, 1});
+    require(acquire(graefe, b, graefe_insert) == AbortConflict,
+            "Graefe named scan blocks insert");
+    require(graefe.unlock_all(b) == RCOK && graefe.unlock_all(a) == RCOK,
+            "Graefe batch cleanup");
+    require(acquire(graefe, b, graefe_insert) == RCOK, "Graefe insert before batch");
+    require(graefe.lock_batch(a, LockMode::GraefeS, graefe_ranges,
+                              LockKind::GraefeKeyRange) == AbortConflict,
+            "Graefe insert blocks named batch");
+    require(graefe.unlock_all(a) == RCOK && graefe.unlock_all(b) == RCOK,
+            "Graefe insert-before-batch cleanup");
+    require(graefe.get_lock_count() == 0, "Graefe fast cleanup");
+}
+
 void contract_checks(BTreeIndex& tree, IRangeLockManager& locks) {
     // A composite mode is only valid with its own lock kind.
     require(locks.lock(61001, LockMode::GraefeNS, KeyRangeEnt::open(10, 20),
@@ -278,6 +442,8 @@ int main() {
         lomet_examples(tree, locks);
         graefe_examples(tree, locks);
         boundary_examples(locks);
+        named_shard_examples();
+        named_fast_path_examples();
         contract_checks(tree, locks);
         std::cout << "composite range lock test passed\n";
         return 0;

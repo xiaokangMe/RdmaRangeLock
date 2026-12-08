@@ -1,8 +1,8 @@
 // FAST 2023 Citron Alg.1–3 adapter; transaction locks only, no index access.
 #pragma once
 #include "citron/client.h"
-#include "lock/lock_manager.h"
-#include "lock/backend_lifecycle.h"
+#include "concurrency_control/lock_manager/lock_manager.h"
+#include "concurrency_control/lock_manager/backend_lifecycle.h"
 #include <memory>
 #include <string>
 namespace citron {

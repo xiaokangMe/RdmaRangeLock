@@ -16,6 +16,10 @@ class KeyRangeEnt {
 public:
     idx_key_t StartKey{0};
     idx_key_t EndKey{0};
+    // Optional canonical boundary-key lock name used by the local sharded lock
+    // table. It never changes RangeLock::conflicts; it only selects the shard.
+    idx_key_t name_key{0};
+    bool has_name{false};
     bool has_start{false};
     bool has_end{false};
     Bound start_bound{Bound::Closed};

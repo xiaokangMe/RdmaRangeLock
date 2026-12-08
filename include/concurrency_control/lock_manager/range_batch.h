@@ -4,7 +4,7 @@
 #include <vector>
 
 #include "common/range.h"
-#include "concurrency_control/lock_manager/lock_manager.h"
+#include "common/types.h"
 
 namespace rrl {
 

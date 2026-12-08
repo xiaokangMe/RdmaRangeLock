@@ -1,5 +1,7 @@
 #pragma once
 #include "txn/workload.h"
+#include <chrono>
+#include <cstdint>
 #include <stdexcept>
 namespace rrl::detail {
 // Graefe2010 section 5.1: neighboring physical keys define next/prior units.
@@ -23,7 +25,8 @@ inline bool same_observation(const KeyObservation& a,const KeyObservation& b,boo
 // Compact next/prior scan locks are a continuous union determined only by
 // the boundary neighbors. Interior keys cannot change that union. Gap planning
 // still enumerates physical records and therefore uses the default full path.
-inline bool observe_keys(BTreeIndex& tree,const Operation& op,KeyObservation& out,bool enumerate_range=true) {
+inline bool observe_keys(BTreeIndex& tree,const Operation& op,KeyObservation& out,
+                         bool enumerate_range=true,std::uint64_t* tree_ns=nullptr) {
     if(op.kind==OperationKind::RangeRead && op.key>=op.end_key) {
         if(op.key>op.end_key)throw std::invalid_argument("reversed key range");
         out={};return true;
@@ -33,8 +36,14 @@ inline bool observe_keys(BTreeIndex& tree,const Operation& op,KeyObservation& ou
     if(!tree.key_neighbors(op.end_key,out.upper))
         throw std::runtime_error("index has no key-neighbor metadata capability");
     if(!enumerate_range){out.keys.clear();return true;}
-    if(!tree.key_range_into(KeyRangeEnt::half_open(op.key,op.end_key),out.keys))
-        throw std::runtime_error("index has no key-range metadata capability");
+    // Optional coarse tree-access timing for the range metadata lookup. The
+    // index has no per-latch wait counter, so callers label this tree_access.
+    const auto begin=std::chrono::steady_clock::now();
+    const bool ok=tree.key_range_into(KeyRangeEnt::half_open(op.key,op.end_key),out.keys);
+    if(tree_ns)*tree_ns+=static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now()-begin).count());
+    if(!ok)throw std::runtime_error("index has no key-range metadata capability");
     // A mutation between the three short snapshots is a normal replan abort.
     auto first=out.lower.present?op.key:out.lower.successor;
     const bool first_inside=out.lower.present ||
@@ -71,8 +80,8 @@ inline KeyRangeEnt graefe_unit(idx_key_t key,bool has_next,idx_key_t next) {
     return has_next?KeyRangeEnt::half_open(key,next):KeyRangeEnt::from_left(key,Bound::Closed);
 }
 
-inline void key_plan(const Operation& op,const KeyObservation& s,PolicyProtocol protocol,
-                     std::vector<KeyRequest>& plan) {
+inline void key_plan_ranges(const Operation& op,const KeyObservation& s,PolicyProtocol protocol,
+                            std::vector<KeyRequest>& plan) {
     plan.clear();const bool scan=op.kind==OperationKind::RangeRead;
     if(scan && op.key>=op.end_key)return;
     const bool read=op.kind==OperationKind::Read || scan;
@@ -250,5 +259,32 @@ inline void key_plan(const Operation& op,const KeyObservation& s,PolicyProtocol 
     // Lock them too, not just rows returned by a live-record scan.
     if(protocol==PolicyProtocol::Gap)for(auto key:s.keys)
         add(LockMode::S,KeyRangeEnt::point(key),LockKind::Record);
+}
+
+// Fill the canonical boundary key used for local shard selection. Predicate,
+// exact-range and hierarchy requests keep their empty name and old sharding.
+inline void key_plan(const Operation& op,const KeyObservation& s,PolicyProtocol protocol,
+                     std::vector<KeyRequest>& plan) {
+    key_plan_ranges(op,s,protocol,plan);
+    if(protocol!=PolicyProtocol::LometKrl && protocol!=PolicyProtocol::GraefeModes &&
+       protocol!=PolicyProtocol::PriorKey) return;
+    for(auto& request:plan) {
+        if(protocol==PolicyProtocol::LometKrl) {
+            const auto parts=lomet_mode_parts(request.mode);
+            // Insert/Delete/intention ranges may overlap a differently named
+            // KRL after a split. Keep those locks in every shard so the full
+            // range conflict matrix still sees them.
+            if(parts.range==LometRangeMode::IIn || parts.range==LometRangeMode::ID ||
+               parts.range==LometRangeMode::X) continue;
+            // KRL is named by its upper key; the open tail has no upper key
+            // and falls back to its predecessor/StartKey.
+            request.range.name_key = request.range.has_end ? request.range.EndKey :
+                (request.range.has_start ? request.range.StartKey : 0);
+        } else {
+            // Graefe/prior-key units are anchored on their lower boundary.
+            request.range.name_key = request.range.has_start ? request.range.StartKey : 0;
+        }
+        request.range.has_name = true;
+    }
 }
 } // namespace rrl::detail

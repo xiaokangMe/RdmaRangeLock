@@ -15,6 +15,8 @@ struct PolicyRunConfig {
     std::string exact_lock_table{"auto"};
     bool exact_latency{true},exact_statistics{true};
     std::string key_lock_table{"auto"};
+    // Opt-in flat named-key table for Lomet/Graefe read/update locks.
+    bool named_fast_locks{false};
     bool key_latency{true},key_statistics{true};
     std::string hierarchy_lock_table{"auto"};
     bool hierarchy_latency{true},hierarchy_statistics{true};
@@ -49,6 +51,10 @@ struct PolicyRunConfig {
     std::function<void()> measurement_begin;
     LocalNativePolicyState* shared_local_state{nullptr};
     bool index_preloaded{false};
+    // Kimura pilot: one metadata observation, plan/lock, one revalidation,
+    // and one data scan. The historical path keeps an additional candidate
+    // scan before locking.
+    bool kimura_single_cursor{false};
     OfficialYcsbEStream* official_ycsb_e_stream{nullptr};
 };
 struct PolicyStats {

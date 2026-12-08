@@ -298,11 +298,21 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                             ++first;continue;
                         }
                         const auto mode=plan[first].mode;const auto kind=plan[first].kind;
+                        // Lomet IIn/ID/X units keep has_name=false; they must not
+                        // enter the named batch (the fast manager rejects a mixed
+                        // batch) and stay on the legacy all-shard path instead.
+                        const bool named=plan[first].range.has_name;
                         ranges.clear();std::size_t last=first;
                         while(last<plan.size() && !plan[last].instant &&
-                              plan[last].mode==mode && plan[last].kind==kind)
+                              plan[last].mode==mode && plan[last].kind==kind &&
+                              plan[last].range.has_name==named)
                             ranges.push_back(plan[last++].range);
-                        if(!acquire_batch(mode,ranges,kind))return false;
+                        if(named) {
+                            if(!acquire_batch(mode,ranges,kind))return false;
+                        } else {
+                            for(const auto& range:ranges)
+                                if(!acquire(mode,range,kind))return false;
+                        }
                         first=last;
                     }
                     return true;
@@ -362,15 +372,32 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                            !acquire(LockMode::S,range,cfg.protocol==PolicyProtocol::Griffin?LockKind::GriffinPredicate:LockKind::PrecisionPredicate))break;
                         if(classic) {
                             auto& before=key_before[worker];auto& after=key_after[worker];
-                            if(!detail::observe_keys(index,op,before)){outcome=TxnResult::Conflict;break;}
+                            auto observe=[&](detail::KeyObservation& observed) {
+                                ++s.observe_calls;
+                                return detail::observe_keys(index,op,observed,true,&s.tree_access_ns);
+                            };
+                            if(!observe(before)){outcome=TxnResult::Conflict;break;}
                             // Candidate values are never consumed. The second
                             // scan reads only after the complete protection set.
-                            auto& rows=scans[worker];index.scan_range_into(range,rows);s.rows_scanned+=rows.size();
+                            // Kimura's single-cursor path omits this candidate
+                            // scan and keeps the revalidation below.
+                            if(!cfg.kimura_single_cursor) {
+                                auto& rows=scans[worker];
+                                const auto begin=Clock::now();
+                                index.scan_range_into(range,rows);
+                                s.tree_access_ns+=ns(Clock::now()-begin);++s.scan_calls;
+                                s.rows_scanned+=rows.size();
+                            }
                             detail::key_plan(op,before,cfg.protocol,key_plans[worker]);
                             if(!acquire_key_plan())break;
-                            if(!detail::observe_keys(index,op,after) ||
+                            if(!observe(after) ||
                                !detail::same_observation(before,after,true)){outcome=TxnResult::Conflict;break;}
-                            auto& verified=rechecks[worker];index.scan_range_into(range,verified);s.rows_rechecked+=verified.size();
+                            auto& verified=rechecks[worker];
+                            const auto verify_begin=Clock::now();
+                            index.scan_range_into(range,verified);
+                            s.tree_access_ns+=ns(Clock::now()-verify_begin);++s.scan_calls;
+                            if(cfg.kimura_single_cursor)s.rows_scanned+=verified.size();
+                            s.rows_rechecked+=verified.size();
                             for(const auto& row:verified)account_value(row.key,static_cast<const std::uint64_t*>(row.value));
                             account_inserted(range,verified);
                         } else if(cfg.protocol==PolicyProtocol::Griffin) {
@@ -421,10 +448,12 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                             cfg.protocol==PolicyProtocol::Gap && op.kind==OperationKind::Insert ? LockKind::Gap : LockKind::Record;
                         if(classic) {
                             auto& before=key_before[worker];auto& after=key_after[worker];
-                            if(!detail::observe_keys(index,op,before)){outcome=TxnResult::Conflict;break;}
+                            ++s.observe_calls;
+                            if(!detail::observe_keys(index,op,before,true,&s.tree_access_ns)){outcome=TxnResult::Conflict;break;}
                             detail::key_plan(op,before,cfg.protocol,key_plans[worker]);
                             if(!acquire_key_plan())break;
-                            if(!detail::observe_keys(index,op,after) ||
+                            ++s.observe_calls;
+                            if(!detail::observe_keys(index,op,after,true,&s.tree_access_ns) ||
                                !detail::same_observation(before,after,false)){outcome=TxnResult::Conflict;break;}
                         }
                         if(cfg.protocol==PolicyProtocol::Precision) {
@@ -623,7 +652,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         const auto& s=p.stats;const auto& m=s.policy;
 #define SUM(f) result.f+=s.f
         SUM(transactions);SUM(committed);SUM(aborted);SUM(operations);SUM(reads);SUM(updates);SUM(inserts);SUM(deletes);
-        SUM(range_reads);SUM(rows_found);SUM(rows_scanned);SUM(rows_rechecked);SUM(lock_acquires);SUM(lock_conflicts);SUM(checksum);
+        SUM(range_reads);SUM(rows_found);SUM(rows_scanned);SUM(rows_rechecked);
+        SUM(observe_calls);SUM(scan_calls);SUM(tree_access_ns);
+        SUM(lock_acquires);SUM(lock_conflicts);SUM(checksum);
         SUM(lock_errors);SUM(index_errors);SUM(lock_release_failures);SUM(failed_transactions);
         SUM(lock_capacity_aborts);SUM(lock_gate_aborts);
 #undef SUM

@@ -33,24 +33,23 @@ WORKLOADS = ("ycsb-a", "ycsb-e", "ycsb-e-skew")
 def make_matrix_config() -> dict:
     """唯一的默认矩阵配置；直接编辑这里即可改变实验，运行时不带 CLI 参数。
 
-    官方 YCSB-E 主协议矩阵：precision-lock、aries-kvl、lomet-krl、
-    graefe-modes、deneva-single-range-lock、deneva-double-range-lock。
-    theta 0..1.5，线程 1..64，实验口径固定为 10 秒预热 + 10 秒测量。
+    补充 leaf=2（order 3）单线程扫描；只有 precision/lomet/graefe 支持，
+    ARIES/Deneva 要求 order>=4，leaf=1 被全局 order>=3 拒绝。
     """
     return {
-        "name": "main-workloade-theta-thread-matrix",
+        "name": "leaf-keys-low-v2-1t",
         "build": "build-modular",
-        "output": "experiments/results/main-workloade-theta-thread-matrix.csv",
-        "log_dir": "experiments/logs/main-workloade-theta-thread-matrix",
+        "output": "experiments/results/leaf-keys-low-v2-1t.csv",
+        "log_dir": "experiments/logs/leaf-keys-low-v2-1t",
         "duration": 10,
         "warmup": 10,
         "keys": 10_000,
         "txns": 10_000,
         "ops": 10,
-        "threads": [1, 2, 4, 6, 8, 16, 32, 64],
+        "threads": [1],
         "seed": 8,
         "order": 128,
-        "leaf_keys": [],
+        "leaf_keys": [2],
         "tpcc_items": 5,
         "max_attempts": 1000,
         "wait_timeout_ms": 5000,
@@ -61,11 +60,8 @@ def make_matrix_config() -> dict:
         "workloads": ["ycsb-e"],
         "protocols": [
             "precision-lock",
-            "aries-kvl",
             "lomet-krl",
             "graefe-modes",
-            "deneva-single-range-lock",
-            "deneva-double-range-lock",
         ],
         "wait_policies": ["no-wait"],
         "ranges": [100],
@@ -74,6 +70,7 @@ def make_matrix_config() -> dict:
         "request_distribution": "zipfian",
         "ycsb_unique_keys": 1,
         "key_lock_table": "generic",
+        "named_fast_locks": True,
         "precision_lock_table": "generic",
     }
 
@@ -163,6 +160,7 @@ def csv_row(output: str) -> dict[str, str]:
 
 def cases(args: argparse.Namespace):
     policies = tuple(args.wait_policies)
+    placements = tuple(args.insert_placements)
     for theta, data_fraction, opn_fraction in itertools.product(
         args.zipf_values, args.hotspot_data_fractions, args.hotspot_opn_fractions
     ):
@@ -172,10 +170,10 @@ def cases(args: argparse.Namespace):
             for range_length in ranges:
                 for protocol in args.protocols:
                     widths = args.buckets if protocol == "hierarchical" else (args.default_bucket,)
-                    protocol_policies = ("protocol-default",) if protocol in ("none", "citron", "aries-kvl") else policies
+                    protocol_policies = ("protocol-default",) if protocol in ("none", "citron") else policies
                     for leaf in (args.leaf_keys or [None]):
                         order = leaf + 1 if leaf is not None else args.order
-                        for bucket, wait_policy in itertools.product(widths, protocol_policies):
+                        for bucket, wait_policy, placement in itertools.product(widths, protocol_policies, placements):
                             if protocol in ADAPTER_PROTOCOLS and workload != "ycsb-e":
                                 continue
                             yield {
@@ -190,12 +188,14 @@ def cases(args: argparse.Namespace):
                                 "wait_policy": wait_policy,
                                 "leaf_keys": leaf,
                                 "order": order,
+                                "insert_placement": placement,
                             }
 
 
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     defaults = make_matrix_config()
+    named_fast_locks = bool(defaults.get("named_fast_locks", True))
     def resolve_path(value):
         if value is None:
             return None
@@ -242,6 +242,10 @@ def main() -> int:
     parser.add_argument("--precision-lock-table", choices=("auto", "generic", "compact"),
                         default=defaults.get("precision_lock_table", "generic"),
                         help="precision-lock table layout; generic keeps it comparable with the other protocols")
+    parser.add_argument("--insert-placements", nargs="+",
+                        choices=("hashed-sequence", "hot-unique", "hot-duplicate"),
+                        default=defaults.get("insert_placements", ["hashed-sequence"]),
+                        help="where a YCSB-E insert puts its key; hashed-sequence is the official profile")
     parser.add_argument("--dry-run", action="store_true", help="print case count and commands without starting the runner")
     parser.add_argument("--resume", type=Path, default=None,
                         help="resume an existing CSV; every recorded matrix_case is skipped")
@@ -298,6 +302,7 @@ def main() -> int:
         "protocols": args.protocols,
         "wait_policies": args.wait_policies,
         "key_lock_table": args.key_lock_table,
+        "named_fast_locks": named_fast_locks,
         "precision_lock_table": args.precision_lock_table,
         "ranges": args.ranges,
         "buckets": args.buckets,
@@ -338,6 +343,7 @@ def main() -> int:
             "matrix_case": str(number),
             "matrix_leaf_keys": "" if case["leaf_keys"] is None else str(case["leaf_keys"]),
             "matrix_order": str(case["order"]),
+            "matrix_insert_placement": case["insert_placement"],
         }
     for number, (threads, case) in enumerate(plan, 1):
         if number in recorded_cases:
@@ -355,15 +361,22 @@ def main() -> int:
             "--duration", str(args.duration), "--warmup", str(args.warmup), "--format", "csv",
             "--execution-mode", "threads", "--coroutines", "1",
         ]
-        if case["cc"] not in ("none", "aries-kvl"):
+        if case["cc"] != "none":
             command += ["--wait-policy", case["wait_policy"], "--max-attempts", str(args.max_attempts),
                         "--wait-timeout-ms", str(args.wait_timeout_ms), "--lock-budget", str(args.lock_budget)]
         if case["cc"] in ("next-key", "gap-lock", "prior-key", "lomet-krl", "graefe-modes"):
             command += ["--key-lock-table", args.key_lock_table]
+        if named_fast_locks and case["cc"] in ("lomet-krl", "graefe-modes"):
+            command += ["--named-fast-locks", "1"]
         if case["cc"] == "precision-lock":
             command += ["--precision-lock-table", args.precision_lock_table]
+        if case["insert_placement"] != "hashed-sequence":
+            command += ["--insert-distribution", case["insert_placement"]]
         leaf_label = "" if case["leaf_keys"] is None else f"-l{case['leaf_keys']}"
-        label = f"{number:04d}-{case['workload']}-{case['cc']}-{case['profile']}{leaf_label}-t{threads}-b{case['bucket']}-{case['wait_policy']}"
+        placement_label = ("" if case["insert_placement"] == "hashed-sequence"
+                           else f"-ip-{case['insert_placement']}")
+        label = (f"{number:04d}-{case['workload']}-{case['cc']}-{case['profile']}{leaf_label}"
+                 f"-t{threads}-b{case['bucket']}-{case['wait_policy']}{placement_label}")
         try:
             completed = subprocess.run(command, cwd=root, text=True, capture_output=True, check=True)
             row = csv_row(completed.stdout)

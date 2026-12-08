@@ -33,23 +33,26 @@ WORKLOADS = ("ycsb-a", "ycsb-e", "ycsb-e-skew")
 def make_matrix_config() -> dict:
     """唯一的默认矩阵配置；直接编辑这里即可改变实验，运行时不带 CLI 参数。
 
-    补充 leaf=2（order 3）单线程扫描；只有 precision/lomet/graefe 支持，
-    ARIES/Deneva 要求 order>=4，leaf=1 被全局 order>=3 拒绝。
+    六协议全矩阵（上一份 leaf=2 配置已备份到
+    experiments/configs/matrix-config-prev-leaf-keys-low-v2-1t.txt）：
+    YCSB-E 95% 范围读 + 5% 插入（官方比例），插入落在热点键邻域的第一个空位（键唯一、scan 行数不变），
+    lomet-krl / graefe-modes 启用命名快表，等待策略统一 no-wait。
     """
     return {
-        "name": "leaf-keys-low-v2-1t",
+        "name": "main-workloade-six-protocols-2m21-hotuniq",
         "build": "build-modular",
-        "output": "experiments/results/leaf-keys-low-v2-1t.csv",
-        "log_dir": "experiments/logs/leaf-keys-low-v2-1t",
+        "output": "experiments/results/main-workloade-six-protocols-2m21-hotuniq.csv",
+        "log_dir": "experiments/logs/main-workloade-six-protocols-2m21-hotuniq",
         "duration": 10,
         "warmup": 10,
-        "keys": 10_000,
+        "keys": 2_097_152,
         "txns": 10_000,
+        # 仅影响旧固定 trace 路径；官方 YCSB-E 流恒为每事务 1 个操作。
         "ops": 10,
-        "threads": [1],
+        "threads": [1, 2, 4, 6, 8, 16, 32, 64],
         "seed": 8,
         "order": 128,
-        "leaf_keys": [2],
+        "leaf_keys": [],
         "tpcc_items": 5,
         "max_attempts": 1000,
         "wait_timeout_ms": 5000,
@@ -59,11 +62,15 @@ def make_matrix_config() -> dict:
         "hotspot_opn_fractions": [0.8],
         "workloads": ["ycsb-e"],
         "protocols": [
-            "precision-lock",
             "lomet-krl",
             "graefe-modes",
+            "precision-lock",
+            "aries-kvl",
+            "deneva-single-range-lock",
+            "deneva-double-range-lock",
         ],
         "wait_policies": ["no-wait"],
+        "insert_placements": ["hot-unique"],
         "ranges": [100],
         "buckets": [64],
         "default_bucket": 64,

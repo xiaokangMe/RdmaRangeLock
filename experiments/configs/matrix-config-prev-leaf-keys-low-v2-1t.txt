@@ -1,0 +1,46 @@
+def make_matrix_config() -> dict:
+    """唯一的默认矩阵配置；直接编辑这里即可改变实验，运行时不带 CLI 参数。
+
+    补充 leaf=2（order 3）单线程扫描；只有 precision/lomet/graefe 支持，
+    ARIES/Deneva 要求 order>=4，leaf=1 被全局 order>=3 拒绝。
+    """
+    return {
+        "name": "leaf-keys-low-v2-1t",
+        "build": "build-modular",
+        "output": "experiments/results/leaf-keys-low-v2-1t.csv",
+        "log_dir": "experiments/logs/leaf-keys-low-v2-1t",
+        "duration": 10,
+        "warmup": 10,
+        "keys": 10_000,
+        "txns": 10_000,
+        "ops": 10,
+        "threads": [1],
+        "seed": 8,
+        "order": 128,
+        "leaf_keys": [2],
+        "tpcc_items": 5,
+        "max_attempts": 1000,
+        "wait_timeout_ms": 5000,
+        "lock_budget": 16384,
+        "zipf_values": [0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5],
+        "hotspot_data_fractions": [0.2],
+        "hotspot_opn_fractions": [0.8],
+        "workloads": ["ycsb-e"],
+        "protocols": [
+            "precision-lock",
+            "lomet-krl",
+            "graefe-modes",
+        ],
+        "wait_policies": ["no-wait"],
+        "ranges": [100],
+        "buckets": [64],
+        "default_bucket": 64,
+        "request_distribution": "zipfian",
+        "ycsb_unique_keys": 1,
+        "key_lock_table": "generic",
+        "named_fast_locks": True,
+        "precision_lock_table": "generic",
+    }
+
+
+def 

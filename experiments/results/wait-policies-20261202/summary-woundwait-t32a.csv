@@ -1,0 +1,16 @@
+policy,cc,threads,theta,tps,committed,aborted,attempts,lock_conflicts,retries,wound_aborts,deadline_aborts,retry_exhausted,max_retries,warmup_committed,warmup_aborted,lock_errors,index_errors,failed_transactions
+wound-wait,next-key,32,0,2071.23,20720,43,20763,0,16,16,27,0,4,20919,42,0,0,0
+wound-wait,next-key,32,0.1,2812.66,28139,51,28190,0,26,26,25,0,9,22421,50,0,0,0
+wound-wait,next-key,32,0.3,2927,29280,46,29326,0,19,19,27,0,2,29709,45,0,0,0
+wound-wait,next-key,32,0.5,2625.15,26268,105,26373,0,79,79,26,0,9,25399,96,0,0,0
+wound-wait,next-key,32,0.7,121.14,1212,659,1871,72,631,567,20,0,80,1584,1657,0,0,0
+wound-wait,lomet-krl,32,0,2272.05,22730,43,22773,0,15,15,28,0,5,24736,71,0,0,0
+wound-wait,lomet-krl,32,0.1,2137.22,21380,49,21429,0,20,20,29,0,4,20746,45,0,0,0
+wound-wait,lomet-krl,32,0.3,2353.19,23542,51,23593,0,23,23,28,0,6,22648,51,0,0,0
+wound-wait,lomet-krl,32,0.5,2193.02,21943,123,22066,0,99,99,24,0,9,20213,96,0,0,0
+wound-wait,lomet-krl,32,0.7,55.3771,554,667,1221,23,637,622,22,0,60,736,989,0,0,0
+wound-wait,graefe-modes,32,0,3783.04,37835,48,37883,0,22,22,26,0,4,39358,53,0,0,0
+wound-wait,graefe-modes,32,0.1,3901.83,39024,43,39067,0,16,16,27,0,2,38853,60,0,0,0
+wound-wait,graefe-modes,32,0.3,3913.59,39143,44,39187,0,21,21,23,0,2,38998,43,0,0,0
+wound-wait,graefe-modes,32,0.5,3676.69,36775,93,36868,0,73,73,20,0,2,36573,123,0,0,0
+wound-wait,graefe-modes,32,0.7,182.706,1828,3464,5292,68,3432,3370,26,0,194,1724,5818,0,0,0

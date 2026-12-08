@@ -1,0 +1,61 @@
+{
+  "commit": "2df33022805ec960cf8f2753b740044ce5770edf",
+  "binary": "/home/dell/RDMARange/RdmaRangeLock/build-composite/rrl_workload_runner",
+  "base": [
+    "--index",
+    "v2",
+    "--workload",
+    "ycsb-e",
+    "--keys",
+    "2097152",
+    "--txns",
+    "5000",
+    "--ops",
+    "10",
+    "--range",
+    "32",
+    "--max-attempts",
+    "1000",
+    "--wait-timeout-ms",
+    "5000",
+    "--lock-budget",
+    "16384",
+    "--order",
+    "128",
+    "--seed",
+    "8",
+    "--format",
+    "csv",
+    "--execution-mode",
+    "threads",
+    "--coroutines",
+    "1",
+    "--key-lock-table",
+    "generic"
+  ],
+  "duration": 10,
+  "warmup": 10,
+  "policies": [
+    "wait-die"
+  ],
+  "threads": [
+    32
+  ],
+  "thetas": [
+    "0",
+    "0.1",
+    "0.3",
+    "0.5",
+    "0.7",
+    "0.9",
+    "1.1",
+    "1.3",
+    "1.5"
+  ],
+  "protocols": [
+    "next-key",
+    "lomet-krl",
+    "graefe-modes"
+  ],
+  "started": "2026-12-02T07:09:57"
+}

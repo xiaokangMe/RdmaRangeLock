@@ -1,0 +1,7 @@
+policy,cc,threads,theta,tps,committed,aborted,attempts,lock_conflicts,retries,wound_aborts,deadline_aborts,retry_exhausted,max_retries,warmup_committed,warmup_aborted,lock_errors,index_errors,failed_transactions
+no-wait,next-key,32,0.9,289.928,291,6097,6388,6072,6062,0,25,3,999,364,7352,0,0,0
+no-wait,lomet-krl,32,0.9,303.899,305,5988,6293,5964,5954,0,24,2,999,374,7883,0,0,0
+no-wait,graefe-modes,32,0.9,308.794,310,4760,5070,4736,4726,0,24,3,999,327,6917,0,0,0
+wound-wait,next-key,32,0.9,69.7115,70,3151,3221,1,3119,3131,19,0,174,49,767,0,0,0
+wound-wait,lomet-krl,32,0.9,35.7705,36,63,99,0,33,44,19,0,3,27,195,0,0,0
+wound-wait,graefe-modes,32,0.9,70.664,71,374,445,1,343,356,17,0,23,57,366,0,0,0

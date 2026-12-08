@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include "workload/insert_placement.h"
 #include <chrono>
 #include <memory>
 #include <cstdint>
@@ -48,6 +49,9 @@ struct WorkloadConfig {
     // Official CoreWorkload proportions; YCSB-E uses 0/0/0.95/0.05.
     double read_proportion{0.0}, update_proportion{0.0};
     double scan_proportion{0.95}, insert_proportion{0.05};
+    // Insert placement policy; every executor consumes the same request stream,
+    // so this is the only switch that decides where a new record goes.
+    InsertPlacement insert_placement{InsertPlacement::HashedSequence};
     // auto uses scrambled Zipf for official E; E-skew defaults to hotspot.
     std::string request_distribution{"auto"};
     double hotspot_data_fraction{0.2};

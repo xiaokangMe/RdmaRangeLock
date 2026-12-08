@@ -13,6 +13,9 @@ public:
                    const std::set<idx_key_t>& committed_out_of_order);
 private:
     double theta_{0.99}, zetan_{0}, eta_{0}, alpha_{0}, zeta2theta_{0};
+    // Fixed scrambled-zipfian modulus: YCSB fixes the generator keyspace for the
+    // whole run so the hot keys never move (CoreWorkload comment on expectednewkeys).
+    idx_key_t zipf_modulus_{0};
 };
 void generate_official_ycsb_e(
     TransactionTrace& transaction, const WorkloadConfig& config,

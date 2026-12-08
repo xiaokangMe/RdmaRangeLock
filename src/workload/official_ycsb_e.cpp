@@ -13,6 +13,10 @@
 #include <unordered_map>
 namespace rrl::workload_detail {
 namespace {
+// Upper bound on how far a zipf-drawn insert may walk before it falls back
+// to the sequential frontier (hot regions are dense, so this only guards the
+// pathological case).
+constexpr std::size_t kMaxInsertAdvance = 4096;
 constexpr std::uint64_t kYcsbZipfianItemCount = 10000000001ULL;
 constexpr double kYcsbDefaultZeta = 26.46902820178302;
 double zeta_tail_sum(std::uint64_t count, double theta) {
@@ -43,6 +47,13 @@ double zipfian_zeta(double theta) {
 }  // namespace
 OfficialYcsbEKeyChooser::OfficialYcsbEKeyChooser(const WorkloadConfig& config)
     : theta_(std::string(WorkloadTrace::key_distribution(config)) == "uniform" ? 0.0 : config.zipf_theta) {
+    // Exactly YCSB's CoreWorkload: expectednewkeys = opcount * insertproportion * 2
+    // (2 is YCSB's fudge factor), generator range = insertstart + insertcount +
+    // expectednewkeys, i.e. an inclusive span of insertcount + expectednewkeys + 1.
+    const double expected_new_keys =
+        static_cast<double>(config.transaction_count) * config.insert_proportion * 2.0;
+    zipf_modulus_ = config.key_count + static_cast<idx_key_t>(expected_new_keys) + 1;
+    if (zipf_modulus_ == 0) zipf_modulus_ = 1;
     zetan_ = zipfian_zeta(theta_);
     zeta2theta_ = 1.0 + std::pow(0.5, theta_);
     alpha_ = theta_ == 1.0 ? 0.0 : 1.0 / (1.0 - theta_);
@@ -69,7 +80,7 @@ idx_key_t OfficialYcsbEKeyChooser::next(
             const double u = std::generate_canonical<double, 53>(random);
             const auto rank = static_cast<std::uint64_t>(
                 std::exp(u * std::log(static_cast<double>(kYcsbZipfianItemCount))));
-            const auto key = ycsb_hash_key(rank) % (acknowledged_max + 1);
+            const auto key = ycsb_hash_key(rank) % zipf_modulus_;
             if (committed(key)) return key;
         }
     }
@@ -84,7 +95,7 @@ idx_key_t OfficialYcsbEKeyChooser::next(
             rank = sample >= kYcsbZipfianItemCount
                 ? kYcsbZipfianItemCount - 1 : static_cast<std::uint64_t>(sample);
         }
-        const idx_key_t key = ycsb_hash_key(rank) % (acknowledged_max + 1);
+        const idx_key_t key = ycsb_hash_key(rank) % zipf_modulus_;
         if (committed(key)) return key;
     }
 }
@@ -227,7 +238,15 @@ bool OfficialYcsbEStream::next(std::size_t worker,TransactionTrace& transaction,
     if(transaction.operations.front().kind!=OperationKind::Insert)return true;
 
     std::lock_guard<std::mutex> guard(state.insert_mutex);
-    auto logical_key=state.next_insert_key;
+    const auto placement=state.config.insert_placement;
+    idx_key_t logical_key=state.next_insert_key;
+    idx_key_t hot_physical=0;
+    if(placement!=InsertPlacement::HashedSequence) {
+        std::shared_lock<std::shared_mutex> hot_guard(state.keys_mutex);
+        const idx_key_t hot=state.chooser.next(random,state.acknowledged_max,
+            state.next_insert_key,state.committed_logical_keys);
+        hot_physical=ycsb_string_order_key(hot);
+    }
     while(state.reserved_logical_keys.count(logical_key) ||
           state.committed_logical_keys.count(logical_key)) {
         if(logical_key==std::numeric_limits<idx_key_t>::max())
@@ -236,14 +255,15 @@ bool OfficialYcsbEStream::next(std::size_t worker,TransactionTrace& transaction,
     }
     if(logical_key==std::numeric_limits<idx_key_t>::max())
         throw std::overflow_error("YCSB-E insert key space exhausted");
-
     auto& operation=transaction.operations.front();
-    const auto physical_key=ycsb_string_order_key(logical_key);
+    const auto physical_key=place_insert(placement,hot_physical,
+        ycsb_string_order_key(logical_key),state.initial_keys,state.inserted_keys,
+        workload_detail::kMaxInsertAdvance);
     std::set<idx_key_t> physical_node_source;
     physical_node_source.insert(physical_key);
     std::set<idx_key_t> logical_node_source;
     logical_node_source.insert(logical_key);
-    PendingInsert pending;
+    Impl::PendingInsert pending;
     pending.logical_key=logical_key;
     pending.physical_key=physical_key;
     pending.physical_node=physical_node_source.extract(physical_node_source.begin());

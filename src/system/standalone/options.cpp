@@ -79,6 +79,10 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
             else policy.hierarchy_deescalate_after=n;
             measured=true;
         }
+        else if(option=="--insert-distribution") {
+            if(!parse_insert_placement(value,config.insert_placement))
+                throw std::invalid_argument("insert-distribution must be hashed-sequence, hot-unique or hot-duplicate");
+        }
         else if(option=="--ycsb-insert-behavior") {
             if(value!="deneva" && value!="legacy-upsert")throw std::invalid_argument("ycsb-insert-behavior must be deneva or legacy-upsert");
             config.deneva_ycsb_insert=value=="deneva";
@@ -141,6 +145,10 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         else if (option == "--key-lock-table") {
             if(value!="auto" && value!="generic" && value!="compact")throw std::invalid_argument("key-lock-table must be auto, generic or compact");
             policy.key_lock_table=value;measured=true;
+        }
+        else if (option == "--named-fast-locks") {
+            if(value!="0" && value!="1")throw std::invalid_argument("named-fast-locks must be 0 or 1");
+            policy.named_fast_locks=value=="1";measured=true;
         }
         else if (option == "--key-latency" || option == "--key-statistics") {
             if(value!="0" && value!="1")throw std::invalid_argument(option+" must be 0 or 1");

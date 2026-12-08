@@ -38,6 +38,11 @@ struct Locks {
     std::map<txnid_t,std::set<Name>> owned;
     std::map<txnid_t,std::set<txnid_t>> waiting;
     std::size_t peak{0};
+    // Same wait-policy dimension as the generic lock manager, so ARIES/KVL can be
+    // measured under no-wait / wait-die / wound-wait like every other protocol.
+    WaitPolicy policy{WaitPolicy::WaitDie};
+    std::set<txnid_t> wounded;
+    std::atomic<std::uint64_t> wounds{0},wound_aborts{0};
     std::atomic<std::uint64_t> requests{0},instants{0},waits{0};
     bool cycle(txnid_t node,txnid_t target,std::set<txnid_t>& seen) {
         if(!seen.insert(node).second)return false;
@@ -57,6 +62,7 @@ struct Locks {
         const auto result=old?lock_mode_join(old->mode,mode):mode;
         bool counted=false;
         for(;;) {
+            if(wounded.erase(txn)) {waiting.erase(txn);return {Status::Deadlock,old};}
             std::set<txnid_t> blockers;
             const auto resource=table.find(name);
             if(resource!=table.end())for(const auto& h:resource->second)
@@ -71,6 +77,15 @@ struct Locks {
                 return {Status::Ok,old};
             }
             if(conditional)return {Status::NotFound,old}; // internal "not immediately grantable"
+            // Deadlock-free arbitration: smaller txn id = older transaction.
+            if(policy==WaitPolicy::NoWait) return {Status::Deadlock,old};
+            const bool older_than_all=txn<*blockers.begin();
+            if(policy==WaitPolicy::WaitDie && !older_than_all) {++wound_aborts;return {Status::Deadlock,old};}
+            if(policy==WaitPolicy::WoundWait) {
+                if(!older_than_all) {++wound_aborts;return {Status::Deadlock,old};}
+                for(const auto victim:blockers) wounded.insert(victim);
+                ++wounds;changed.notify_all();
+            }
             waiting[txn]=std::move(blockers);
             std::set<txnid_t> seen;
             if(cycle(txn,txn,seen)) {waiting.erase(txn);return {Status::Deadlock,old};}
@@ -105,7 +120,7 @@ struct Locks {
             }
             owned.erase(own);
         }
-        waiting.erase(txn);changed.notify_all();
+        waiting.erase(txn);wounded.erase(txn);changed.notify_all();
     }
     std::optional<LockMode> held(txnid_t txn,Name name) {
         std::lock_guard<std::mutex> guard(mutex);
@@ -152,7 +167,10 @@ struct Hold {
     }
     ~Hold(){release();}
 };
-struct Undo {bool inserted;Entry entry;};
+struct Undo {
+    enum Kind {Insert,Delete,Update} kind;
+    Entry entry; // For Update, entry.value is the before-image.
+};
 struct Temporary {Name name;std::optional<Holding> prior;};
 }
 
@@ -181,7 +199,8 @@ struct Index::Impl {
     std::function<void(const Event&)> observer;
     using State=Transaction::State;
 
-    Impl(std::size_t o,bool u,std::chrono::milliseconds t):order(o),unique(u),timeout(t) {
+    Impl(std::size_t o,bool u,std::chrono::milliseconds t,WaitPolicy p):order(o),unique(u),timeout(t) {
+        locks.policy=p;
         if(o<4 || t.count()<=0)throw std::invalid_argument("ARIES/KVL order >= 4 and positive lock timeout required");
         root=make_page(true);
     }
@@ -560,7 +579,7 @@ struct Index::Impl {
                 }
                 if(mode==LockMode::X){++replications;event(tx,Phase::Replicated,key_name(entry.key),leaf,mode);}
                 // Volatile undo record, reserved before mutation. This is not WAL.
-                tx.undo.push_back({true,entry});
+                tx.undo.push_back({Undo::Insert,entry});
             }
             entries.insert(std::lower_bound(entries.begin(),entries.end(),entry,less),entry);
             assign_leaf(leaf,entries);
@@ -569,6 +588,56 @@ struct Index::Impl {
             else {++inserts;event(tx,Phase::Inserted,key_name(entry.key),leaf,mode);}
             return Status::Ok;
         }
+    }
+
+    // Value-only update: the key-map cluster and its RID ordinal stay fixed.
+    // The record lock is taken first (as Insert/Delete do), then the KVL X
+    // lock is granted conditionally while the leaf is latched; a conflicting
+    // holder makes this action wait with no page latch and revalidate.
+    Status update(State& tx,Entry entry,bool undo=false) {
+        if(!undo) {auto status=record_x(tx,entry.rid);if(status!=Status::Ok)return status;}
+        const Entry probe{entry.key,entry.rid,0};
+        SearchPath hint,path;bool has_hint=false;
+        for(;;) {
+            Hold first=search(tx,probe,true,has_hint?&hint:nullptr,&path);
+            auto* leaf=first.page;
+            auto cluster=std::lower_bound(leaf->clusters.begin(),leaf->clusters.end(),probe.key,
+                [](const Page::Cluster& item,idx_key_t key){return item.key<key;});
+            if(cluster==leaf->clusters.end() || cluster->key!=probe.key)return Status::NotFound;
+            auto rid=std::lower_bound(cluster->rids.begin(),cluster->rids.end(),probe.rid,
+                [](const Page::RidValue& item,rid_t value){return item.rid<value;});
+            if(rid==cluster->rids.end() || rid->rid!=probe.rid)return Status::NotFound;
+            if(!undo) {
+                const auto reply=conditional(tx,key_name(entry.key),LockMode::X,Duration::Commit,leaf);
+                if(reply.status!=Status::Ok) {
+                    hint=path;has_hint=true;
+                    first.release();std::optional<Temporary> unused;
+                    const auto status=wait(tx,key_name(entry.key),LockMode::X,Duration::Commit,unused);
+                    if(status!=Status::Ok)return status;
+                    ++revalidations;continue;
+                }
+                tx.undo.push_back({Undo::Update,{probe.key,probe.rid,rid->value}});
+            }
+            rid->value=entry.value;
+            ++leaf->version;
+            if(undo)++undos;
+            return Status::Ok;
+        }
+    }
+    // Undo restores only the value; it runs with the transaction's commit
+    // locks still held and therefore does not reacquire them.
+    Status restore_value(State& tx,const Entry& before) {
+        Hold first=search(tx,before,true);
+        auto* leaf=first.page;
+        auto cluster=std::lower_bound(leaf->clusters.begin(),leaf->clusters.end(),before.key,
+            [](const Page::Cluster& item,idx_key_t key){return item.key<key;});
+        if(cluster==leaf->clusters.end() || cluster->key!=before.key)return Status::NotFound;
+        auto rid=std::lower_bound(cluster->rids.begin(),cluster->rids.end(),before.rid,
+            [](const Page::RidValue& item,rid_t value){return item.rid<value;});
+        if(rid==cluster->rids.end() || rid->rid!=before.rid)return Status::NotFound;
+        rid->value=before.value;
+        ++leaf->version;
+        return Status::Ok;
     }
 
     // Figure 10: physically unlink an empty leaf, then propagate upward with
@@ -656,7 +725,7 @@ struct Index::Impl {
                 tree=std::unique_lock<std::shared_mutex>(tree_latch,std::try_to_lock);
                 if(!tree.owns_lock()){first.release();posc(tx);continue;}
             }
-            if(!undo)tx.undo.push_back({false,removed});
+            if(!undo)tx.undo.push_back({Undo::Delete,removed});
             entries.erase(entries.begin()+slot);assign_leaf(leaf,entries);++leaf->version;--records;
             if(undo){++undos;event(tx,Phase::UndoInsert,key_name(probe.key),leaf);}
             else {++deletes;event(tx,Phase::Deleted,key_name(probe.key),leaf,LockMode::X,duration);}
@@ -672,14 +741,15 @@ Index::Transaction::~Transaction() {
     // Undo requires only page latches; retain all commit locks through undo.
     auto& tx=*state_;
     for(auto it=tx.undo.rbegin();it!=tx.undo.rend();++it) {
-        auto status=it->inserted?tx.index->erase(tx,it->entry,true):tx.index->insert(tx,it->entry,true);
+        const auto status=it->kind==Undo::Insert?tx.index->erase(tx,it->entry,true):
+            it->kind==Undo::Delete?tx.index->insert(tx,it->entry,true):tx.index->restore_value(tx,it->entry);
         if(status!=Status::Ok)std::terminate();
     }
     tx.index->locks.finish(tx.id);tx.active=false;
 }
 txnid_t Index::Transaction::id() const {return state_->id;}
 bool Index::Transaction::active() const {return state_->active;}
-Index::Index(std::size_t order,bool unique,std::chrono::milliseconds timeout):impl_(new Impl(order,unique,timeout)){}
+Index::Index(std::size_t order,bool unique,std::chrono::milliseconds timeout,WaitPolicy policy):impl_(new Impl(order,unique,timeout,policy)){}
 Index::~Index()=default;
 std::unique_ptr<Index::Transaction> Index::begin() {
     auto state=std::make_unique<Transaction::State>();state->index=impl_.get();state->id=impl_->next_txn.fetch_add(1);
@@ -693,13 +763,15 @@ Status Index::abort(Transaction& transaction) {
     if(!impl_->valid(transaction))return Status::Invalid;
     auto& tx=*transaction.state_;
     for(auto it=tx.undo.rbegin();it!=tx.undo.rend();++it) {
-        const auto status=it->inserted?impl_->erase(tx,it->entry,true):impl_->insert(tx,it->entry,true);
+        const auto status=it->kind==Undo::Insert?impl_->erase(tx,it->entry,true):
+            it->kind==Undo::Delete?impl_->insert(tx,it->entry,true):impl_->restore_value(tx,it->entry);
         if(status!=Status::Ok)throw std::logic_error("logical undo failed");
     }
     tx.undo.clear();impl_->locks.finish(tx.id);tx.active=false;return Status::Ok;
 }
 Status Index::insert(Transaction& tx,Entry entry) {return impl_->valid(tx)?impl_->insert(*tx.state_,entry):Status::Invalid;}
 Status Index::erase(Transaction& tx,idx_key_t key,rid_t rid) {return impl_->valid(tx)?impl_->erase(*tx.state_,{key,rid,0}):Status::Invalid;}
+Status Index::update(Transaction& tx,Entry entry) {return impl_->valid(tx)?impl_->update(*tx.state_,entry):Status::Invalid;}
 Status Index::fetch(Transaction& transaction,idx_key_t key,Start start,Entry& result) {
     if(!impl_->valid(transaction))return Status::Invalid;
     const Entry probe{key,start==Start::Greater?std::numeric_limits<rid_t>::max():0,0};

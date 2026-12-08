@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "concurrency_control/lock_manager/wait_policy.h"
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -41,6 +42,7 @@ struct Event {
 };
 struct Metrics {
     std::uint64_t lock_requests{0}, instant_requests{0}, lock_waits{0};
+    std::uint64_t wounds{0}, wound_aborts{0};
     std::uint64_t revalidations{0}, replications{0}, splits{0}, page_deletes{0};
     std::uint64_t physical_inserts{0}, physical_deletes{0}, undo_actions{0};
     std::uint64_t cursor_fast{0}, cursor_repositions{0};
@@ -74,7 +76,8 @@ public:
     };
 
     explicit Index(std::size_t order=128,bool unique=false,
-                   std::chrono::milliseconds lock_timeout=std::chrono::seconds(5));
+                   std::chrono::milliseconds lock_timeout=std::chrono::seconds(5),
+                   WaitPolicy policy=WaitPolicy::WaitDie);
     ~Index();
     Index(const Index&)=delete;
     Index& operator=(const Index&)=delete;
@@ -83,6 +86,9 @@ public:
     Status abort(Transaction&);
     Status insert(Transaction&,Entry);
     Status erase(Transaction&,idx_key_t,rid_t);
+    // Value-only update of an existing (key,rid): KVL X on the key plus record
+    // X on the RID, then an in-place RidValue.value change under the page latch.
+    Status update(Transaction&,Entry);
     Status fetch(Transaction&,idx_key_t,Start,Entry&);
     Status open(Transaction&,idx_key_t,Start,idx_key_t,Stop,Cursor&,Entry&);
     Status next(Transaction&,Cursor&,Entry&);

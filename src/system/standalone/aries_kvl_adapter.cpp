@@ -186,7 +186,7 @@ int rrl::run_aries_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
         for (const auto& op : tx) trace_inserts += op.insert;
     std::cerr << "trace ready theta=" << c.theta << " inserts=" << trace_inserts
               << "/" << c.trace_txns << "\n";
-    Index index(c.order, false, std::chrono::milliseconds(c.timeout_ms));
+    Index index(c.order, false, std::chrono::milliseconds(c.timeout_ms), policy.wait_policy);
     const auto load_start = Clock::now();
     for (std::uint64_t first = 0; first < c.keys; first += 4096) {
         auto tx = index.begin();
@@ -214,7 +214,7 @@ int rrl::run_aries_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
         after.live_lock_names != 0)
         throw std::runtime_error("measurement validation/accounting failed");
     std::cout << std::setprecision(12)
-              << "{\"algorithm\":\"aries-kvl-paper\",\"policy\":\"wait-deadlock-detect\""
+              << "{\"algorithm\":\"aries-kvl-paper\",\"policy\":\"" << wait_policy_name(policy.wait_policy) << "\""
               << ",\"theta\":" << c.theta << ",\"keys\":" << c.keys
               << ",\"threads\":" << c.threads << ",\"configured_txns\":" << c.trace_txns
               << ",\"transaction_source\":\"" << (stream ? "generated-stream" : "finite-trace") << "\""
@@ -228,6 +228,8 @@ int rrl::run_aries_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     stats_json(measure);
     std::cout << ",\"metrics\":{\"lock_requests\":" << after.lock_requests-before.lock_requests
               << ",\"lock_waits\":" << after.lock_waits-before.lock_waits
+              << ",\"wounds\":" << after.wounds-before.wounds
+              << ",\"wound_aborts\":" << after.wound_aborts-before.wound_aborts
               << ",\"revalidations\":" << after.revalidations-before.revalidations
               << ",\"splits\":" << after.splits-before.splits
               << ",\"cursor_fast\":" << after.cursor_fast-before.cursor_fast

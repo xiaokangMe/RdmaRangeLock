@@ -234,6 +234,13 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         else if (option == "--seed") config.seed = parse_unsigned(value, option);
         else if (option == "--zipf") config.zipf_theta = parse_real(value, option);
         else if (option == "--request-distribution") config.request_distribution=value;
+        else if (option == "--scan-proportion") {
+            const double fraction = parse_real(value, option);
+            if (!(fraction > 0.0 && fraction < 1.0))
+                throw std::invalid_argument("scan-proportion must be in (0,1)");
+            config.scan_proportion = fraction;
+            config.insert_proportion = 1.0 - fraction;
+        }
         else if (option == "--hotspot-data-fraction") config.hotspot_data_fraction=parse_real(value,option);
         else if (option == "--hotspot-opn-fraction") config.hotspot_opn_fraction=parse_real(value,option);
         else if (option == "--items") config.tpcc_items_per_order = parse_unsigned(value, option);

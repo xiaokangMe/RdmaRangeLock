@@ -11,6 +11,7 @@ import argparse
 import csv
 import datetime as dt
 import hashlib
+import importlib.util
 import itertools
 import json
 from pathlib import Path
@@ -30,61 +31,38 @@ WAIT_POLICIES = ("no-wait", "wait-die", "wound-wait")
 WORKLOADS = ("ycsb-a", "ycsb-e", "ycsb-e-skew")
 
 
-def make_matrix_config() -> dict:
-    """唯一的默认矩阵配置；直接编辑这里即可改变实验，运行时不带 CLI 参数。
+def config_path_default() -> Path:
+    """默认配置文件；一个实验一个 .py，避免多个会话互相覆盖同一个函数。"""
+    return Path(__file__).resolve().parents[1] / "experiments" / "configs" / "six_protocols_hotuniq.py"
 
-    六协议全矩阵（上一份 leaf=2 配置已备份到
-    experiments/configs/matrix-config-prev-leaf-keys-low-v2-1t.txt）：
-    YCSB-E 95% 范围读 + 5% 插入（官方比例），插入落在热点键邻域的第一个空位（键唯一、scan 行数不变），
-    lomet-krl / graefe-modes 启用命名快表，等待策略统一 no-wait。
-    """
-    return {
-        "name": "main-workloade-six-protocols-2m21-hotuniq",
-        "build": "build-modular",
-        "output": "experiments/results/main-workloade-six-protocols-2m21-hotuniq.csv",
-        "log_dir": "experiments/logs/main-workloade-six-protocols-2m21-hotuniq",
-        "duration": 10,
-        "warmup": 10,
-        "keys": 2_097_152,
-        "txns": 10_000,
-        # 仅影响旧固定 trace 路径；官方 YCSB-E 流恒为每事务 1 个操作。
-        "ops": 10,
-        "threads": [1, 2, 4, 6, 8, 16, 32, 64],
-        "seed": 8,
-        "order": 128,
-        "leaf_keys": [],
-        "tpcc_items": 5,
-        "max_attempts": 1000,
-        "wait_timeout_ms": 5000,
-        "lock_budget": 16384,
-        "zipf_values": [0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5],
-        "hotspot_data_fractions": [0.2],
-        "hotspot_opn_fractions": [0.8],
-        "workloads": ["ycsb-e"],
-        "protocols": [
-            "lomet-krl",
-            "graefe-modes",
-            "precision-lock",
-            "aries-kvl",
-            "deneva-single-range-lock",
-            "deneva-double-range-lock",
-        ],
-        "wait_policies": ["no-wait"],
-        "insert_placements": ["hot-unique"],
-        "ranges": [100],
-        "buckets": [64],
-        "default_bucket": 64,
-        "request_distribution": "zipfian",
-        "ycsb_unique_keys": 1,
-        "key_lock_table": "generic",
-        "named_fast_locks": True,
-        "precision_lock_table": "generic",
-    }
+
+def load_matrix_config(path: Path) -> dict:
+    """读取实验配置模块；模块只需定义一个 CONFIG 字典。"""
+    if not path.is_file():
+        raise SystemExit(f"matrix config not found: {path}")
+    spec = importlib.util.spec_from_file_location("matrix_config", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    config = getattr(module, "CONFIG", None)
+    if not isinstance(config, dict):
+        raise SystemExit(f"{path} must define CONFIG as a dict")
+    return dict(config)
+
+
+def make_matrix_config() -> dict:
+    """兼容旧调用：读取默认配置文件。"""
+    return load_matrix_config(config_path_default())
 
 
 def finite_fraction(value: float, name: str) -> float:
     if not 0.0 <= value <= 1.0:
         raise argparse.ArgumentTypeError(f"{name} must be in [0,1]")
+    return value
+
+
+def scan_fraction(value: float, name: str) -> float:
+    if not 0.0 < value < 1.0:
+        raise argparse.ArgumentTypeError(f"{name} must be in (0,1)")
     return value
 
 
@@ -168,6 +146,7 @@ def csv_row(output: str) -> dict[str, str]:
 def cases(args: argparse.Namespace):
     policies = tuple(args.wait_policies)
     placements = tuple(args.insert_placements)
+    scan_proportions = tuple(getattr(args, "scan_proportions", (0.95,)))
     for theta, data_fraction, opn_fraction in itertools.product(
         args.zipf_values, args.hotspot_data_fractions, args.hotspot_opn_fractions
     ):
@@ -180,7 +159,8 @@ def cases(args: argparse.Namespace):
                     protocol_policies = ("protocol-default",) if protocol in ("none", "citron") else policies
                     for leaf in (args.leaf_keys or [None]):
                         order = leaf + 1 if leaf is not None else args.order
-                        for bucket, wait_policy, placement in itertools.product(widths, protocol_policies, placements):
+                        for bucket, wait_policy, placement, scan in itertools.product(
+                                widths, protocol_policies, placements, scan_proportions):
                             if protocol in ADAPTER_PROTOCOLS and workload != "ycsb-e":
                                 continue
                             yield {
@@ -196,12 +176,17 @@ def cases(args: argparse.Namespace):
                                 "leaf_keys": leaf,
                                 "order": order,
                                 "insert_placement": placement,
+                                "scan_proportion": scan,
                             }
 
 
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
-    defaults = make_matrix_config()
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, default=config_path_default())
+    known, _ = pre.parse_known_args()
+    config_file = known.config if known.config.is_absolute() else root / known.config
+    defaults = load_matrix_config(config_file)
     named_fast_locks = bool(defaults.get("named_fast_locks", True))
     def resolve_path(value):
         if value is None:
@@ -209,6 +194,8 @@ def main() -> int:
         path = Path(value)
         return path if path.is_absolute() else root / path
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=config_file,
+                        help="experiment config module exposing CONFIG; one file per experiment")
     parser.add_argument("--build", type=Path, default=resolve_path(defaults.get("build", "build-shared")))
     parser.add_argument("--output", type=Path, default=resolve_path(defaults.get("output")),
                         help="result CSV; default experiments/results/local-ycsb-<timestamp>.csv")
@@ -249,6 +236,10 @@ def main() -> int:
     parser.add_argument("--precision-lock-table", choices=("auto", "generic", "compact"),
                         default=defaults.get("precision_lock_table", "generic"),
                         help="precision-lock table layout; generic keeps it comparable with the other protocols")
+    parser.add_argument("--scan-proportions", nargs="+",
+                        type=lambda v: scan_fraction(float(v), "scan proportion"),
+                        default=defaults.get("scan_proportions", [0.95]), metavar="FRAC",
+                        help="scan/insert split; the insert proportion is 1 - value")
     parser.add_argument("--insert-placements", nargs="+",
                         choices=("hashed-sequence", "hot-unique", "hot-duplicate"),
                         default=defaults.get("insert_placements", ["hashed-sequence"]),
@@ -308,6 +299,7 @@ def main() -> int:
         "workloads": args.workloads,
         "protocols": args.protocols,
         "wait_policies": args.wait_policies,
+        "scan_proportions": args.scan_proportions,
         "key_lock_table": args.key_lock_table,
         "named_fast_locks": named_fast_locks,
         "precision_lock_table": args.precision_lock_table,
@@ -351,6 +343,7 @@ def main() -> int:
             "matrix_leaf_keys": "" if case["leaf_keys"] is None else str(case["leaf_keys"]),
             "matrix_order": str(case["order"]),
             "matrix_insert_placement": case["insert_placement"],
+            "matrix_scan_proportion": f"{case['scan_proportion']:g}",
         }
     for number, (threads, case) in enumerate(plan, 1):
         if number in recorded_cases:
@@ -379,11 +372,14 @@ def main() -> int:
             command += ["--precision-lock-table", args.precision_lock_table]
         if case["insert_placement"] != "hashed-sequence":
             command += ["--insert-distribution", case["insert_placement"]]
+        if abs(case["scan_proportion"] - 0.95) > 1e-9:
+            command += ["--scan-proportion", f"{case['scan_proportion']:g}"]
         leaf_label = "" if case["leaf_keys"] is None else f"-l{case['leaf_keys']}"
         placement_label = ("" if case["insert_placement"] == "hashed-sequence"
                            else f"-ip-{case['insert_placement']}")
+        scan_label = "" if abs(case["scan_proportion"] - 0.95) < 1e-9 else f"-s{case['scan_proportion']:g}"
         label = (f"{number:04d}-{case['workload']}-{case['cc']}-{case['profile']}{leaf_label}"
-                 f"-t{threads}-b{case['bucket']}-{case['wait_policy']}{placement_label}")
+                 f"-t{threads}-b{case['bucket']}-{case['wait_policy']}{placement_label}{scan_label}")
         try:
             completed = subprocess.run(command, cwd=root, text=True, capture_output=True, check=True)
             row = csv_row(completed.stdout)

@@ -327,6 +327,12 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
               << ",\"row_s_acquires\":" << after.row_s_acquires - before.row_s_acquires
               << ",\"row_x_acquires\":" << after.row_x_acquires - before.row_x_acquires
               << ",\"row_conflicts\":" << after.row_conflicts - before.row_conflicts
+              << ",\"directory_wait_ns\":" << after.directory_wait_ns - before.directory_wait_ns
+              << ",\"scan_ns\":" << after.scan_ns - before.scan_ns
+              << ",\"insert_ns\":" << after.insert_ns - before.insert_ns
+              << ",\"lock_ns\":" << after.lock_ns - before.lock_ns
+              << ",\"release_ns\":" << after.release_ns - before.release_ns
+              << ",\"tree_latch_wait_ns\":" << after.tree_latch_wait_ns - before.tree_latch_wait_ns
               << ",\"wounds\":" << after.wounds - before.wounds
               << ",\"validation_aborts\":" << after.validation_aborts - before.validation_aborts
               << ",\"splits\":" << after.splits - before.splits << "}}\n";

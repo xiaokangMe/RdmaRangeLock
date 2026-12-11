@@ -1,4 +1,5 @@
 #include "concurrency_control/aries_kvl/aries_kvl.h"
+#include "common/scope_timer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +39,8 @@ struct Locks {
     std::map<txnid_t,std::set<Name>> owned;
     std::map<txnid_t,std::set<txnid_t>> waiting;
     std::size_t peak{0};
+    std::atomic<std::uint64_t> hold_ns{0};
+    std::atomic<std::uint64_t> finish_ns{0};
     // Same wait-policy dimension as the generic lock manager, so ARIES/KVL can be
     // measured under no-wait / wait-die / wound-wait like every other protocol.
     WaitPolicy policy{WaitPolicy::WaitDie};
@@ -52,6 +55,7 @@ struct Locks {
         return false;
     }
     Reply request(txnid_t txn,Name name,LockMode mode,Duration duration,bool conditional,Clock::time_point deadline) {
+        ScopeNs lock_timer(hold_ns);
         ++requests;if(duration==Duration::Instant)++instants;
         std::unique_lock<std::mutex> guard(mutex);
         auto old=[&]()->std::optional<Holding> {
@@ -111,6 +115,7 @@ struct Locks {
         changed.notify_all();
     }
     void finish(txnid_t txn) {
+        ScopeNs release_timer(finish_ns);
         std::lock_guard<std::mutex> guard(mutex);
         const auto own=owned.find(txn);
         if(own!=owned.end()) {
@@ -189,6 +194,11 @@ struct Index::Impl {
     std::chrono::milliseconds timeout;
     std::vector<std::unique_ptr<Page>> pages; // retired pages retained: cursor pointers remain valid
     std::mutex page_directory;
+    std::atomic<std::uint64_t> directory_wait_ns{0};
+    std::atomic<std::uint64_t> scan_ns{0};
+    std::atomic<std::uint64_t> insert_ns{0};
+    std::atomic<std::uint64_t> cursor_ns{0};
+    std::atomic<std::uint64_t> tree_latch_wait_ns{0};
     Page* root;
     std::shared_mutex tree_latch; // only SMOs request X; ordinary actions never take S
     Locks locks;
@@ -769,7 +779,10 @@ Status Index::abort(Transaction& transaction) {
     }
     tx.undo.clear();impl_->locks.finish(tx.id);tx.active=false;return Status::Ok;
 }
-Status Index::insert(Transaction& tx,Entry entry) {return impl_->valid(tx)?impl_->insert(*tx.state_,entry):Status::Invalid;}
+Status Index::insert(Transaction& tx,Entry entry) {
+    ScopeNs insert_timer(impl_->insert_ns);
+    return impl_->valid(tx)?impl_->insert(*tx.state_,entry):Status::Invalid;
+}
 Status Index::erase(Transaction& tx,idx_key_t key,rid_t rid) {return impl_->valid(tx)?impl_->erase(*tx.state_,{key,rid,0}):Status::Invalid;}
 Status Index::update(Transaction& tx,Entry entry) {return impl_->valid(tx)?impl_->update(*tx.state_,entry):Status::Invalid;}
 Status Index::fetch(Transaction& transaction,idx_key_t key,Start start,Entry& result) {
@@ -804,7 +817,10 @@ Status Index::next(Transaction& transaction,Cursor& cursor,Entry& result) {
     {
         // Directory synchronization is not the tree's SMO latch and is released
         // before taking a page latch. Page addresses remain stable after retire.
-        std::lock_guard<std::mutex> directory(impl_->page_directory);
+        std::unique_lock<std::mutex> directory(impl_->page_directory, std::defer_lock);
+        const auto directory_wait_begin=std::chrono::steady_clock::now();
+        directory.lock();
+        impl_->directory_wait_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-directory_wait_begin).count()),std::memory_order_relaxed);
         if(cursor.page && cursor.page<=impl_->pages.size())page=impl_->pages[cursor.page-1].get();
     }
         if(page) {
@@ -858,6 +874,7 @@ Status Index::next(Transaction& transaction,Cursor& cursor,Entry& result) {
     return status;
 }
 Status Index::scan(Transaction& tx,idx_key_t start,idx_key_t end,std::vector<Entry>& rows) {
+    ScopeNs scan_timer(impl_->scan_ns);
     rows.clear();if(start>=end)return Status::Ok;
     Cursor cursor;Entry row;
     auto status=open(tx,start,Start::GreaterEqual,end,Stop::Less,cursor,row);
@@ -915,7 +932,13 @@ std::size_t Index::height() const {
     std::size_t height=1;auto* page=impl_->root;while(!page->leaf){++height;page=page->children.front();}return height;
 }
 Metrics Index::metrics() const {
-    Metrics m;m.lock_requests=impl_->locks.requests;m.instant_requests=impl_->locks.instants;m.lock_waits=impl_->locks.waits;
+    Metrics m;m.directory_wait_ns=impl_->directory_wait_ns.load(std::memory_order_relaxed);
+    m.scan_ns=impl_->scan_ns.load(std::memory_order_relaxed);
+    m.lock_ns=impl_->locks.hold_ns.load(std::memory_order_relaxed);
+    m.release_ns=impl_->locks.finish_ns.load(std::memory_order_relaxed);
+    m.cursor_ns=impl_->cursor_ns.load(std::memory_order_relaxed);
+    m.tree_latch_wait_ns=impl_->tree_latch_wait_ns.load(std::memory_order_relaxed);
+    m.insert_ns=impl_->insert_ns.load(std::memory_order_relaxed);m.lock_requests=impl_->locks.requests;m.instant_requests=impl_->locks.instants;m.lock_waits=impl_->locks.waits;
     m.revalidations=impl_->revalidations;m.replications=impl_->replications;m.splits=impl_->splits;m.page_deletes=impl_->page_deletes;
     m.physical_inserts=impl_->inserts;m.physical_deletes=impl_->deletes;m.undo_actions=impl_->undos;
     m.cursor_fast=impl_->cursor_fast;m.cursor_repositions=impl_->cursor_repositions;m.max_page_latches=impl_->max_latches;

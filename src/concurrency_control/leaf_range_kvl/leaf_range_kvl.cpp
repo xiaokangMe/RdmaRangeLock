@@ -1,4 +1,5 @@
 #include "concurrency_control/leaf_range_kvl/leaf_range_kvl.h"
+#include "common/scope_timer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -117,6 +118,12 @@ struct Index::Impl {
     std::chrono::milliseconds wait_timeout;
     std::vector<std::unique_ptr<Page>> pages;
     std::mutex page_directory;
+    std::atomic<std::uint64_t> directory_wait_ns{0};
+    std::atomic<std::uint64_t> scan_ns{0};
+    std::atomic<std::uint64_t> insert_ns{0};
+    std::atomic<std::uint64_t> lock_ns{0};
+    std::atomic<std::uint64_t> release_ns{0};
+    std::atomic<std::uint64_t> tree_latch_wait_ns{0};
     Page* root;
     std::shared_mutex tree_latch;
     std::atomic<txnid_t> next_txn{1};
@@ -164,7 +171,13 @@ struct Index::Impl {
     }
 
     Page* page_by_id(std::uint64_t id) {
-        std::lock_guard<std::mutex> guard(page_directory);
+        std::unique_lock<std::mutex> guard(page_directory, std::defer_lock);
+        const auto wait_begin = std::chrono::steady_clock::now();
+        guard.lock();
+        directory_wait_ns.fetch_add(
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - wait_begin).count()),
+            std::memory_order_relaxed);
         return id && id <= pages.size() ? pages[id - 1].get() : nullptr;
     }
 
@@ -234,10 +247,13 @@ struct Index::Impl {
     bool valid(const Transaction& tx) const { return tx.state_ && tx.state_->index == this && tx.state_->active; }
 
     void posc() {
-        std::shared_lock<std::shared_mutex> wait(tree_latch);
+        std::shared_lock<std::shared_mutex> wait(tree_latch, std::defer_lock);
+        { const auto wb=std::chrono::steady_clock::now(); wait.lock();
+          tree_latch_wait_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-wb).count()),std::memory_order_relaxed); }
     }
 
     Status lock_leaf(Page* page, bool write) {
+        ScopeNs lock_timer(lock_ns);
         if (write) {
             std::uint64_t expected = 0;
             if (!page->intent_lock.compare_exchange_strong(expected, kLeafX)) {
@@ -285,6 +301,7 @@ struct Index::Impl {
     }
 
     void release_locks(State& tx) {
+        ScopeNs release_timer(release_ns);
         for (const auto& held : tx.locks) {
             if (held.exclusive) held.lock->owner.store(0, std::memory_order_release);
             else held.lock->readers.fetch_sub(1, std::memory_order_acq_rel);
@@ -316,6 +333,7 @@ struct Index::Impl {
     }
 
     void release_held_leaves(State& tx) {
+        ScopeNs release_timer(release_ns);
         for (auto& held : tx.held_leaves) unlock_leaf(held.page, held.exclusive);
         tx.held_leaves.clear();
     }
@@ -355,6 +373,7 @@ struct Index::Impl {
     // leaf/range lock. Row locks are held until commit, matching Deneva's
     // finish()/unlock_read_data + unlock_read_range split.
     Status lock_row(State& tx, RidLock* lock, bool write) {
+        ScopeNs lock_timer(lock_ns);
         if (!lock) return Status::Invalid;
         for (auto& held : tx.locks) {
             if (held.lock != lock) continue;
@@ -994,6 +1013,7 @@ Status Index::abort(Transaction& transaction) {
 }
 
 Status Index::insert(Transaction& tx, Entry entry) {
+    ScopeNs insert_timer(impl_->insert_ns);
     return impl_->valid(tx) ? impl_->insert(*tx.state_, entry) : Status::Invalid;
 }
 
@@ -1087,6 +1107,7 @@ Status Index::next(Transaction& transaction, Cursor& cursor, Entry& result) {
 }
 
 Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std::vector<Entry>& rows) {
+    ScopeNs scan_timer(impl_->scan_ns);
     rows.clear();
     if (start >= end) return Status::Ok;
     auto& tx = *transaction.state_;
@@ -1165,7 +1186,9 @@ void Index::load(const std::vector<Entry>& entries) {
 }
 
 std::vector<Entry> Index::inspect() const {
-    std::shared_lock<std::shared_mutex> tree(impl_->tree_latch);
+    std::shared_lock<std::shared_mutex> tree(impl_->tree_latch, std::defer_lock);
+    { const auto wb=std::chrono::steady_clock::now(); tree.lock();
+      impl_->tree_latch_wait_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-wb).count()),std::memory_order_relaxed); }
     auto* page = impl_->root;
     while (!page->leaf) page = page->children.front();
     std::vector<Entry> rows;
@@ -1177,7 +1200,9 @@ std::vector<Entry> Index::inspect() const {
 }
 
 bool Index::validate() const {
-    std::shared_lock<std::shared_mutex> tree(impl_->tree_latch);
+    std::shared_lock<std::shared_mutex> tree(impl_->tree_latch, std::defer_lock);
+    { const auto wb=std::chrono::steady_clock::now(); tree.lock();
+      impl_->tree_latch_wait_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-wb).count()),std::memory_order_relaxed); }
     std::size_t count = 0, leaf_depth = 0;
     Page* previous = nullptr;
     bool have_leaf = false;
@@ -1264,7 +1289,9 @@ bool Index::validate() const {
 std::size_t Index::size() const { return impl_->records; }
 
 std::size_t Index::height() const {
-    std::shared_lock<std::shared_mutex> tree(impl_->tree_latch);
+    std::shared_lock<std::shared_mutex> tree(impl_->tree_latch, std::defer_lock);
+    { const auto wb=std::chrono::steady_clock::now(); tree.lock();
+      impl_->tree_latch_wait_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-wb).count()),std::memory_order_relaxed); }
     std::size_t height = 1;
     auto* page = impl_->root;
     while (!page->leaf) {
@@ -1276,6 +1303,12 @@ std::size_t Index::height() const {
 
 Metrics Index::metrics() const {
     Metrics m;
+    m.directory_wait_ns = impl_->directory_wait_ns.load(std::memory_order_relaxed);
+    m.scan_ns = impl_->scan_ns.load(std::memory_order_relaxed);
+    m.insert_ns = impl_->insert_ns.load(std::memory_order_relaxed);
+    m.lock_ns = impl_->lock_ns.load(std::memory_order_relaxed);
+    m.release_ns = impl_->release_ns.load(std::memory_order_relaxed);
+    m.tree_latch_wait_ns = impl_->tree_latch_wait_ns.load(std::memory_order_relaxed);
     m.leaf_s_acquires = impl_->s_acquires.load(std::memory_order_relaxed);
     m.leaf_x_acquires = impl_->x_acquires.load(std::memory_order_relaxed);
     m.leaf_conflicts = impl_->leaf_conflicts.load(std::memory_order_relaxed);

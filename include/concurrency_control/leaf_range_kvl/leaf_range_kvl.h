@@ -70,6 +70,13 @@ struct Metrics {
     std::uint64_t physical_inserts{0};
     std::uint64_t physical_deletes{0};
     std::uint64_t undo_actions{0};
+    // Instrumentation: where the wall time goes (see docs/instrumentation).
+    std::uint64_t directory_wait_ns{0};
+    std::uint64_t scan_ns{0};
+    std::uint64_t insert_ns{0};
+    std::uint64_t lock_ns{0};
+    std::uint64_t release_ns{0};
+    std::uint64_t tree_latch_wait_ns{0};
     std::size_t live_leaf_locks{0};
     std::size_t peak_leaf_locks{0};
     std::size_t pages{0};

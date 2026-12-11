@@ -46,6 +46,14 @@ struct Metrics {
     std::uint64_t revalidations{0}, replications{0}, splits{0}, page_deletes{0};
     std::uint64_t physical_inserts{0}, physical_deletes{0}, undo_actions{0};
     std::uint64_t cursor_fast{0}, cursor_repositions{0};
+    // Instrumentation: where the wall time goes.
+    std::uint64_t directory_wait_ns{0};
+    std::uint64_t scan_ns{0};
+    std::uint64_t insert_ns{0};
+    std::uint64_t lock_ns{0};
+    std::uint64_t release_ns{0};
+    std::uint64_t cursor_ns{0};
+    std::uint64_t tree_latch_wait_ns{0};
     std::size_t live_lock_names{0}, peak_lock_names{0}, max_page_latches{0};
 };
 

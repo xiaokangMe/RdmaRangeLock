@@ -228,6 +228,12 @@ int rrl::run_aries_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     stats_json(measure);
     std::cout << ",\"metrics\":{\"lock_requests\":" << after.lock_requests-before.lock_requests
               << ",\"lock_waits\":" << after.lock_waits-before.lock_waits
+              << ",\"scan_ns\":" << after.scan_ns-before.scan_ns
+              << ",\"insert_ns\":" << after.insert_ns-before.insert_ns
+              << ",\"lock_ns\":" << after.lock_ns-before.lock_ns
+              << ",\"release_ns\":" << after.release_ns-before.release_ns
+              << ",\"cursor_ns\":" << after.cursor_ns-before.cursor_ns
+              << ",\"tree_latch_wait_ns\":" << after.tree_latch_wait_ns-before.tree_latch_wait_ns
               << ",\"wounds\":" << after.wounds-before.wounds
               << ",\"wound_aborts\":" << after.wound_aborts-before.wound_aborts
               << ",\"revalidations\":" << after.revalidations-before.revalidations

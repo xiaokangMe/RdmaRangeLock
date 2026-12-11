@@ -436,7 +436,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                             // keys are deliberately not consumed without a lock.
                             if(outcome==TxnResult::Ok)account_inserted(range,verified);
                         } else {
-                            auto& rows=scans[worker];index.scan_range_into(range,rows);s.rows_scanned+=rows.size();
+                            auto& rows=scans[worker];
+                            { const auto b=Clock::now(); index.scan_range_into(range,rows); s.tree_access_ns+=ns(Clock::now()-b); ++s.scan_calls; }
+                            s.rows_scanned+=rows.size();
                             for(const auto& row:rows)account_value(row.key,static_cast<const std::uint64_t*>(row.value));
                             account_inserted(range,rows);
                         }
@@ -529,7 +531,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 if(!index.healthy())throw std::runtime_error("data backend failed; retain active transaction");
                 if(outcome==TxnResult::Ok)outcome=prepare(id).result;
                 if(outcome==TxnResult::Ok) {
+                    const auto insert_begin=Clock::now();
                     const auto rc=index.apply_batch(pending);
+                    s.insert_ns+=ns(Clock::now()-insert_begin);
                     if(rc==AbortCapacity){++s.lock_capacity_aborts;outcome=TxnResult::Conflict;}
                     else if(rc!=RCOK){++s.index_errors;outcome=TxnResult::Error;}
                 }
@@ -653,7 +657,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
 #define SUM(f) result.f+=s.f
         SUM(transactions);SUM(committed);SUM(aborted);SUM(operations);SUM(reads);SUM(updates);SUM(inserts);SUM(deletes);
         SUM(range_reads);SUM(rows_found);SUM(rows_scanned);SUM(rows_rechecked);
-        SUM(observe_calls);SUM(scan_calls);SUM(tree_access_ns);
+        SUM(observe_calls);SUM(scan_calls);SUM(tree_access_ns);SUM(insert_ns);
         SUM(lock_acquires);SUM(lock_conflicts);SUM(checksum);
         SUM(lock_errors);SUM(index_errors);SUM(lock_release_failures);SUM(failed_transactions);
         SUM(lock_capacity_aborts);SUM(lock_gate_aborts);

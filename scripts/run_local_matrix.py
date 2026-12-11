@@ -132,6 +132,13 @@ def csv_row(output: str) -> dict[str, str]:
             "wait_policy": str(result.get("wait_policy", result.get("policy", "protocol-default"))),
             "unfinished": str(measurement.get("unfinished", 0)),
             "retry_exhausted": str(measurement.get("exhausted", 0)),
+            "tree_access_ns": str(result.get("metrics", {}).get("scan_ns", "")),
+            "insert_ns": str(result.get("metrics", {}).get("insert_ns", "")),
+            "cursor_ns": str(result.get("metrics", {}).get("cursor_ns", "")),
+            "tree_latch_wait_ns": str(result.get("metrics", {}).get("tree_latch_wait_ns", "")),
+            "directory_wait_ns": str(result.get("metrics", {}).get("directory_wait_ns", "")),
+            "lock_call_total_ns": str(result.get("metrics", {}).get("lock_ns", "")),
+            "release_total_ns": str(result.get("metrics", {}).get("release_ns", "")),
         }
     lines = [line for line in output.splitlines() if line.strip()]
     if len(lines) < 2:

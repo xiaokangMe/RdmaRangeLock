@@ -182,53 +182,34 @@ struct Index::Impl {
         return entries;
     }
 
-    void assign_leaf(Page* page, const std::vector<Entry>& entries) {
-        page->keys.clear();
-        page->clusters.clear();
-        std::size_t clusters = 0;
-        idx_key_t last = 0;
-        bool have_last = false;
-        for (const auto& entry : entries)
-            if (!have_last || entry.key != last) {
-                ++clusters;
-                last = entry.key;
-                have_last = true;
-            }
-        page->clusters.reserve(clusters);
-        for (const auto& entry : entries) {
-            if (page->clusters.empty() || page->clusters.back().key != entry.key)
-                page->clusters.push_back({entry.key, {}});
-            page->clusters.back().rids.push_back({entry.rid, entry.value});
+    // Split at a RID boundary, even when both halves share a key.
+    // Move whole clusters except for the one containing the boundary.
+    Entry split_leaf_records(Page* left, Page* right) {
+        auto& clusters = left->clusters;
+        auto remaining = leaf_size(left) / 2;
+        auto cut = clusters.begin();
+        while (remaining >= cut->rids.size()) {
+            remaining -= cut->rids.size();
+            ++cut;
         }
+        right->clusters.reserve(clusters.end() - cut);
+        if (remaining) {
+            auto& tail = right->clusters.emplace_back(Page::Cluster{cut->key, {}});
+            auto first = cut->rids.begin() + remaining;
+            tail.rids.assign(first, cut->rids.end());
+            cut->rids.erase(first, cut->rids.end());
+            ++cut;
+        }
+        for (auto it = cut; it != clusters.end(); ++it)
+            right->clusters.push_back(std::move(*it));
+        clusters.erase(cut, clusters.end());
+        return leaf_at(right, 0, 0);
     }
 
     Entry leaf_at(const Page* page, std::size_t key_slot, std::size_t rid_slot) const {
         const auto& cluster = page->clusters.at(key_slot);
         const auto& rid = cluster.rids.at(rid_slot);
         return {cluster.key, rid.rid, rid.value};
-    }
-
-    struct LockRef {
-        idx_key_t key;
-        rid_t rid;
-        RidLock* lock;
-    };
-    static void capture_locks(const Page* page, std::vector<LockRef>& refs) {
-        for (const auto& cluster : page->clusters)
-            for (const auto& rid : cluster.rids)
-                if (rid.lock) refs.push_back({cluster.key, rid.rid, rid.lock});
-    }
-    static void restore_locks(Page* page, const std::vector<LockRef>& refs) {
-        if (refs.empty()) return;
-        for (auto& cluster : page->clusters)
-            for (auto& rid : cluster.rids) {
-                if (rid.lock) continue;
-                for (const auto& ref : refs)
-                    if (ref.key == cluster.key && ref.rid == rid.rid) {
-                        rid.lock = ref.lock;
-                        break;
-                    }
-            }
     }
 
     bool valid(const Transaction& tx) const { return tx.state_ && tx.state_->index == this && tx.state_->active; }
@@ -354,9 +335,12 @@ struct Index::Impl {
     // Deneva double mode: every touched row takes an S/X lock as well as the
     // leaf/range lock. Row locks are held until commit, matching Deneva's
     // finish()/unlock_read_data + unlock_read_range split.
-    Status lock_row(State& tx, RidLock* lock, bool write) {
+    Status lock_row(State& tx, RidLock* lock, bool write,
+                    std::size_t prior_count = SIZE_MAX) {
         if (!lock) return Status::Invalid;
-        for (auto& held : tx.locks) {
+        const auto count = std::min(prior_count, tx.locks.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            auto& held = tx.locks[i];
             if (held.lock != lock) continue;
             if (held.exclusive || !write) return Status::Ok;
             // S -> X upgrade: drop our reader slot, then claim X only if no
@@ -623,14 +607,7 @@ struct Index::Impl {
         right->sm = true;
         right->parent = page->parent;
         const auto original_next = page->next;
-        std::vector<LockRef> refs;
-        capture_locks(page, refs);
-        const auto entries = leaf_entries(page);
-        const auto middle = entries.size() / 2;
-        assign_leaf(right, std::vector<Entry>(entries.begin() + middle, entries.end()));
-        assign_leaf(page, std::vector<Entry>(entries.begin(), entries.begin() + middle));
-        restore_locks(page, refs);
-        restore_locks(right, refs);
+        Entry separator = split_leaf_records(page, right);
         note_write(tx, page);
         note_write(tx, right);
         right->prev = page;
@@ -642,7 +619,6 @@ struct Index::Impl {
             sibling.page->prev = right;
             ++sibling.page->version;
         }
-        Entry separator = leaf_entries(right).front();
         Page* parent = page->parent;
         leaf.release();
         for (;;) {
@@ -709,15 +685,7 @@ struct Index::Impl {
         Entry separator;
         Page* old_next = copied->next;
         if (was_leaf) {
-            std::vector<LockRef> refs;
-            capture_locks(copied, refs);
-            const auto entries = leaf_entries(copied);
-            const auto middle = entries.size() / 2;
-            separator = entries[middle];
-            assign_leaf(copied, std::vector<Entry>(entries.begin(), entries.begin() + middle));
-            assign_leaf(right, std::vector<Entry>(entries.begin() + middle, entries.end()));
-            restore_locks(copied, refs);
-            restore_locks(right, refs);
+            separator = split_leaf_records(copied, right);
             note_write(tx, copied);
             note_write(tx, right);
             copied->next = right;
@@ -1092,6 +1060,9 @@ Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std
     auto& tx = *transaction.state_;
     for (unsigned attempt = 0; attempt < 128; ++attempt) {
         rows.clear();
+        // A forward pass visits each RID once. A restart must include locks
+        // acquired by the previous pass in its duplicate check.
+        const auto prior_count = tx.locks.size();
         Hold hold = impl_->search(Entry{start, 0, 0}, false);
         if (hold.page->sm || hold.page->retired) {
             hold.release();
@@ -1124,7 +1095,8 @@ Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std
                         return Status::Ok;
                     }
                     RidLock* rid_lock = item.rids[r].lock;
-                    const auto row_locked = impl_->lock_row_if_double(tx, rid_lock);
+                    const auto row_locked = impl_->granularity == Granularity::Double
+                        ? impl_->lock_row(tx, rid_lock, false, prior_count) : Status::Ok;
                     if (row_locked != Status::Ok) {
                         impl_->unlock_tx(tx, page, false);
                         hold.release();

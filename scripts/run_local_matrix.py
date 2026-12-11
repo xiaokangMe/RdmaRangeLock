@@ -81,6 +81,11 @@ def theta_value(value: str) -> float:
     return result
 
 
+def window_abort_rate(aborted: int, committed: int) -> str:
+    finished = aborted + committed
+    return str(aborted / finished) if finished else ""
+
+
 def csv_row(output: str) -> dict[str, str]:
     stripped = output.strip()
     if stripped.startswith("{"):
@@ -89,6 +94,11 @@ def csv_row(output: str) -> dict[str, str]:
         metrics = result.get("metrics", {})
         attempts = int(measurement["attempts"])
         committed = int(measurement["commits"])
+        late = int(measurement["late_commits"])
+        aborted = int(measurement["aborted"])
+        late_aborts = int(measurement["late_aborts"])
+        if aborted < 0 or attempts != committed + late + aborted + late_aborts or measurement.get("errors", 0):
+            raise ValueError("inconsistent adapter attempt counters")
         window_ns = int(float(measurement["window_s"]) * 1_000_000_000)
         algorithm = str(result.get("algorithm", "adapter"))
         protocol = "aries-kvl" if algorithm == "aries-kvl-paper" else algorithm
@@ -106,7 +116,10 @@ def csv_row(output: str) -> dict[str, str]:
             "threads": str(result.get("threads", "")),
             "transactions": str(attempts),
             "committed": str(committed),
-            "aborted": str(max(0, attempts - committed)),
+            "aborted": str(aborted),
+            "late_commits": str(late),
+            "late_aborts": str(late_aborts),
+            "attempt_abort_rate": window_abort_rate(aborted, committed),
             "operations": str(scans + inserts),
             "reads": str(scans),
             "updates": "0",
@@ -140,7 +153,9 @@ def csv_row(output: str) -> dict[str, str]:
     rows = list(reader)
     if len(rows) != 1 or not reader.fieldnames or any(value is None for value in rows[0].values()):
         raise RuntimeError("runner returned malformed CSV")
-    return rows[0]
+    row = rows[0]
+    row["attempt_abort_rate"] = window_abort_rate(int(row["aborted"]), int(row["committed"]))
+    return row
 
 
 def cases(args: argparse.Namespace):

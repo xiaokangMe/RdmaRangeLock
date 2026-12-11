@@ -66,16 +66,18 @@ void LockManager::remember_shards(txnid_t txn_id, const std::size_t* ids,
     if (!count) return;
     std::uint32_t mask = 0;
     for (std::size_t i = 0; i < count; ++i) mask |= 1u << ids[i];
-    std::lock_guard<std::mutex> guard(txn_shards_mutex_);
-    txn_records_[txn_id].shard_mask |= mask;
+    auto& partition = txn_partitions_[txn_id % txn_partitions_.size()];
+    std::lock_guard<std::mutex> guard(partition.mutex);
+    partition.records[txn_id].shard_mask |= mask;
 }
 
 std::vector<std::size_t> LockManager::tracked_shards(txnid_t txn_id) const {
     std::uint32_t mask = 0;
     {
-        std::lock_guard<std::mutex> guard(txn_shards_mutex_);
-        const auto it = txn_records_.find(txn_id);
-        if (it != txn_records_.end()) mask = it->second.shard_mask;
+        auto& partition = txn_partitions_[txn_id % txn_partitions_.size()];
+        std::lock_guard<std::mutex> guard(partition.mutex);
+        const auto it = partition.records.find(txn_id);
+        if (it != partition.records.end()) mask = it->second.shard_mask;
     }
     std::vector<std::size_t> ids;
     for (std::size_t i = 0; i < kLocalLockShards; ++i)
@@ -84,9 +86,10 @@ std::vector<std::size_t> LockManager::tracked_shards(txnid_t txn_id) const {
 }
 
 void LockManager::forget_shard(txnid_t txn_id, std::size_t shard) const {
-    std::lock_guard<std::mutex> guard(txn_shards_mutex_);
-    const auto it = txn_records_.find(txn_id);
-    if (it == txn_records_.end()) return;
+    auto& partition = txn_partitions_[txn_id % txn_partitions_.size()];
+    std::lock_guard<std::mutex> guard(partition.mutex);
+    const auto it = partition.records.find(txn_id);
+    if (it == partition.records.end()) return;
     it->second.shard_mask &= ~(1u << shard);
     // The record is the only handle on the transaction's named chains, so it
     // may only be dropped once every shard chain is empty as well.
@@ -94,12 +97,13 @@ void LockManager::forget_shard(txnid_t txn_id, std::size_t shard) const {
     if (empty)
         for (std::size_t i = 0; i < kLocalLockShards; ++i)
             if (it->second.named_head[i] != 0) { empty = false; break; }
-    if (empty) txn_records_.erase(it);
+    if (empty) partition.records.erase(it);
 }
 
 void LockManager::forget_txn(txnid_t txn_id) const {
-    std::lock_guard<std::mutex> guard(txn_shards_mutex_);
-    txn_records_.erase(txn_id);
+    auto& partition = txn_partitions_[txn_id % txn_partitions_.size()];
+    std::lock_guard<std::mutex> guard(partition.mutex);
+    partition.records.erase(txn_id);
 }
 
 std::vector<std::size_t> LockManager::shard_ids(const KeyRangeEnt& range) const {
@@ -265,8 +269,9 @@ std::uint32_t LockManager::find_named_id(Shard& shard, idx_key_t name, txnid_t t
 void LockManager::remember_named(txnid_t txn_id, const std::uint8_t* owners,
                                  const std::uint32_t* ids, std::size_t count) {
     if (!count) return;
-    std::lock_guard<std::mutex> guard(txn_shards_mutex_);
-    auto& record = txn_records_[txn_id];
+    auto& partition = txn_partitions_[txn_id % txn_partitions_.size()];
+    std::lock_guard<std::mutex> guard(partition.mutex);
+    auto& record = partition.records[txn_id];
     for (std::size_t i = 0; i < count; ++i) {
         const std::size_t owner = owners[i];
         NamedNode& node = shards_[owner].nodes[ids[i] - 1];
@@ -595,12 +600,13 @@ RC LockManager::unlock_all(txnid_t txn_id) {
     std::uint32_t mask = 0;
     std::array<std::uint32_t, kLocalLockShards> heads{};
     {
-        std::lock_guard<std::mutex> guard(txn_shards_mutex_);
-        const auto it = txn_records_.find(txn_id);
-        if (it != txn_records_.end()) {
+        auto& partition = txn_partitions_[txn_id % txn_partitions_.size()];
+        std::lock_guard<std::mutex> guard(partition.mutex);
+        const auto it = partition.records.find(txn_id);
+        if (it != partition.records.end()) {
             mask = it->second.shard_mask;
             heads = it->second.named_head;
-            txn_records_.erase(it);
+            partition.records.erase(it);
         }
     }
     std::vector<std::size_t> ids;

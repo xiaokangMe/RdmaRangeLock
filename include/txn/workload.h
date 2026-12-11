@@ -14,6 +14,7 @@ namespace rrl {
 
 struct RunStats {
     uint64_t transactions{0}, committed{0}, aborted{0}, operations{0};
+    uint64_t late_commits{0}, late_aborts{0};
     uint64_t reads{0}, updates{0}, inserts{0}, deletes{0};
     uint64_t range_reads{0}, rows_found{0}, rows_scanned{0}, rows_rechecked{0};
     uint64_t observe_calls{0}, scan_calls{0}, tree_access_ns{0};

@@ -8,6 +8,10 @@
 #include <mutex>
 #include <set>
 #include <shared_mutex>
+#ifdef __GLIBC__
+#include <pthread.h>
+#include <system_error>
+#endif
 #include <string>
 #include <utility>
 #include <unordered_map>
@@ -170,6 +174,34 @@ void generate_official_ycsb_e(
 
 
 namespace rrl {
+#ifdef __GLIBC__
+// Scans take shared ownership once per request. Let a queued Insert publish
+// its committed key before admitting another group of readers.
+class StreamKeysMutex {
+    pthread_rwlock_t lock_;
+    static void check(int rc) {
+        if (rc) throw std::system_error(rc, std::generic_category());
+    }
+public:
+    StreamKeysMutex() {
+        pthread_rwlockattr_t attr;
+        check(pthread_rwlockattr_init(&attr));
+        int rc = pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+        if (!rc) rc = pthread_rwlock_init(&lock_, &attr);
+        pthread_rwlockattr_destroy(&attr);
+        check(rc);
+    }
+    StreamKeysMutex(const StreamKeysMutex&) = delete;
+    StreamKeysMutex& operator=(const StreamKeysMutex&) = delete;
+    ~StreamKeysMutex() { pthread_rwlock_destroy(&lock_); }
+    void lock_shared() { check(pthread_rwlock_rdlock(&lock_)); }
+    void unlock_shared() { pthread_rwlock_unlock(&lock_); }
+    void lock() { check(pthread_rwlock_wrlock(&lock_)); }
+    void unlock() { pthread_rwlock_unlock(&lock_); }
+};
+#else
+using StreamKeysMutex = std::shared_mutex;
+#endif
 struct OfficialYcsbEStream::Impl {
     struct PendingInsert {
         idx_key_t logical_key{0};
@@ -200,7 +232,7 @@ struct OfficialYcsbEStream::Impl {
     workload_detail::OfficialYcsbEKeyChooser chooser;
     std::vector<idx_key_t> initial_keys;
     std::set<idx_key_t> inserted_keys;
-    std::shared_mutex keys_mutex;
+    StreamKeysMutex keys_mutex;
     std::atomic<txnid_t> next_txn_id;
     const std::size_t worker_count;
     idx_key_t next_insert_key;
@@ -228,7 +260,7 @@ bool OfficialYcsbEStream::next(std::size_t worker,TransactionTrace& transaction,
     std::mt19937_64 random(seed);
     std::size_t max_key=0;
     {
-        std::shared_lock<std::shared_mutex> keys_guard(state.keys_mutex);
+        std::shared_lock<StreamKeysMutex> keys_guard(state.keys_mutex);
         workload_detail::generate_official_ycsb_e(
             transaction,state.config,random,state.chooser,
             state.next_insert_key,state.acknowledged_max,state.initial_keys,
@@ -242,7 +274,7 @@ bool OfficialYcsbEStream::next(std::size_t worker,TransactionTrace& transaction,
     idx_key_t logical_key=state.next_insert_key;
     idx_key_t hot_physical=0;
     if(placement!=InsertPlacement::HashedSequence) {
-        std::shared_lock<std::shared_mutex> hot_guard(state.keys_mutex);
+        std::shared_lock<StreamKeysMutex> hot_guard(state.keys_mutex);
         const idx_key_t hot=state.chooser.next(random,state.acknowledged_max,
             state.next_insert_key,state.committed_logical_keys);
         hot_physical=ycsb_string_order_key(hot);
@@ -297,7 +329,7 @@ void OfficialYcsbEStream::complete(std::size_t worker,const TransactionTrace& tr
 
     const auto logical_key=found->second.logical_key;
     if(committed) {
-        std::unique_lock<std::shared_mutex> keys_guard(state.keys_mutex);
+        std::unique_lock<StreamKeysMutex> keys_guard(state.keys_mutex);
         state.inserted_keys.insert(std::move(found->second.physical_node));
         state.committed_logical_keys.insert(std::move(found->second.logical_node));
         while(state.committed_logical_keys.erase(state.next_insert_key))

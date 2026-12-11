@@ -1,3 +1,4 @@
+#include "txn/attempt_window.h"
 #include "concurrency_control/lock_manager/backend_lifecycle.h"
 #include "txn/workload.h"
 #include "txn/policy_workload.h"
@@ -177,8 +178,6 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
             while(phase.load(std::memory_order_acquire)<target)cooperative_yield();
         };
         auto& pending=writes[worker];
-        TransactionTrace outstanding_stream_txn;
-        bool stream_insert_reserved=false;
         bool active_attempt=false,arrived=false;
         try {
         index.prepare_thread(worker,scan_capacity);index.prepare_write_capacity(maxops);
@@ -186,16 +185,12 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         arrived=true;arrive(1);
         std::size_t cursor=worker;
         auto run_phase=[&] {
-        for(std::size_t& i=cursor;!stopped && (timed || i<total);i+=count) {
-            if(Clock::now()>=deadline)break;
-            const TransactionTrace* transaction=nullptr;
-            if(cfg.official_ycsb_e_stream) {
-                if(!cfg.official_ycsb_e_stream->next(worker,outstanding_stream_txn,deadline))break;
-                stream_insert_reserved=!outstanding_stream_txn.operations.empty() &&
-                    outstanding_stream_txn.operations.front().kind==OperationKind::Insert;
-                transaction=&outstanding_stream_txn;
-            } else transaction=&trace.transactions()[i%total];
-            const auto& txn=*transaction;
+        run_transactions(cfg.official_ycsb_e_stream,worker,deadline,
+            [&]{return !stopped && (timed || cursor<total);},
+            [&](const TransactionTrace* request) {
+            const auto i=cursor;
+            cursor+=count;
+            const auto& txn=request ? *request : trace.transactions()[i%total];
             std::vector<detail::HierarchyRequest> streamed_plan;
             std::vector<std::vector<detail::HierarchyRequest>> streamed_operation_plans;
             if(cfg.official_ycsb_e_stream && cfg.protocol==PolicyProtocol::Hierarchy && !cfg.leaf_hierarchy && !cfg.separator_hierarchy && !conversions)
@@ -211,15 +206,14 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
             const auto logical_start=Clock::now();
             std::uint64_t age=0,retries=0;
             bool completed=false,hard=false,attempted=false;
-            for(std::uint64_t attempt=0;attempt<cfg.max_attempts && !stopped;++attempt) {
-                const auto attempt_start=Clock::now();
-                if(attempt_start>=deadline)break;
+            AttemptWindow{deadline,cfg.max_attempts}.run([&](std::uint64_t attempt, Clock::time_point attempt_start) {
+                if(stopped)return false;
                 attempted=true;++s.transactions;
                 if(attempt){++m.retries;++retries;}
                 auto budget=cfg.wait_timeout_ms*1000000ULL;
                 if(timed)budget=std::min<std::uint64_t>(budget,ns(deadline-attempt_start));
                 const auto begun=begin(cfg.wait_policy,age,budget);
-                if(begun.result!=TxnResult::Ok){++s.lock_errors;++s.failed_transactions;hard=true;stopped=true;break;}
+                if(begun.result!=TxnResult::Ok){++s.lock_errors;++s.failed_transactions;hard=true;stopped=true;return false;}
                 const auto id=begun.id;age=begun.age;active_attempt=true;
                 TxnResult outcome=TxnResult::Ok;
                 bool touched=false,pending_stale=false;
@@ -543,14 +537,17 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 active_attempt=false;
                 if(outcome==TxnResult::Error) {
                     if(!s.index_errors && !s.lock_release_failures)++s.lock_errors;
-                    ++s.failed_transactions;hard=true;stopped=true;break;
+                    ++s.failed_transactions;hard=true;stopped=true;return false;
                 }
                 if(outcome==TxnResult::Ok) {
-                    ++s.committed;completed=true;
-                    p.attempt.add(ns(Clock::now()-attempt_start));p.logical.add(ns(Clock::now()-logical_start));break;
+                    const auto finish=Clock::now();
+                    if(finish<deadline)++s.committed;
+                    else ++s.late_commits;
+                    completed=true;
+                    p.attempt.add(ns(finish-attempt_start));p.logical.add(ns(finish-logical_start));return false;
                 }
                 if(early_in_attempt)++m.deneva_partial_write_aborts;
-                ++s.aborted;
+                if(Clock::now()<deadline)++s.aborted; else ++s.late_aborts;
                 if(outcome==TxnResult::Conflict && !pending_stale)++s.lock_conflicts;
                 if(outcome==TxnResult::Wounded)++m.wound_aborts;
                 if(outcome==TxnResult::Deadline)++m.deadline_aborts;
@@ -558,19 +555,18 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 // Like Deneva's return to the worker after abort: let the
                 // holder/victim run before this same logical txn retries.
                 cooperative_yield();
-            }
-            if(cfg.official_ycsb_e_stream) {
-                cfg.official_ycsb_e_stream->complete(worker,txn,completed);
-                stream_insert_reserved=false;
-            }
-            if(!attempted){--m.logical_started;break;}
+                return true;
+            });
+
+            if(!attempted){--m.logical_started;return false;}
             m.max_retries=std::max(m.max_retries,retries);
             if(completed)m.completed_retries+=retries;
             else m.unfinished_retries+=retries;
             if(hard)++m.logical_failed;
             else if(!completed)++m.unfinished;
             cooperative_yield();
-        }
+            return completed;
+        });
         };
         if(warmup) {
             run_phase();
@@ -591,10 +587,6 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         if(!timed)cursor=worker;
         run_phase();
         } catch(...) {
-            if(stream_insert_reserved && cfg.official_ycsb_e_stream) {
-                try {cfg.official_ycsb_e_stream->complete(worker,outstanding_stream_txn,false);} catch(...) {}
-                stream_insert_reserved=false;
-            }
             ++s.index_errors;stopped=true;
             if(!arrived) {arrived=true;arrive(1);}
             if(warmup && phase.load()<2)arrive(2);
@@ -651,7 +643,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
     for(const auto& p:parts) {
         const auto& s=p.stats;const auto& m=s.policy;
 #define SUM(f) result.f+=s.f
-        SUM(transactions);SUM(committed);SUM(aborted);SUM(operations);SUM(reads);SUM(updates);SUM(inserts);SUM(deletes);
+        SUM(transactions);SUM(committed);SUM(late_commits);SUM(aborted);SUM(late_aborts);SUM(operations);SUM(reads);SUM(updates);SUM(inserts);SUM(deletes);
         SUM(range_reads);SUM(rows_found);SUM(rows_scanned);SUM(rows_rechecked);
         SUM(observe_calls);SUM(scan_calls);SUM(tree_access_ns);
         SUM(lock_acquires);SUM(lock_conflicts);SUM(checksum);
@@ -680,7 +672,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
     }
     pm.successful_attempt=attempt.summary();pm.logical_completion=logical.summary();pm.lock_wait=wait.summary();
     pm.lock_call=call.summary();pm.release=release.summary();
-    result.elapsed_ns=ns(Clock::now()-start);
+    result.elapsed_ns=ns((timed && !stopped ? deadline : Clock::now())-start);
     // Histograms are written only after every worker has released its locks,
     // and outside the measurement window. CSV remains a separate channel.
     if(!cfg.histogram_path.empty() && !result.failed()) {

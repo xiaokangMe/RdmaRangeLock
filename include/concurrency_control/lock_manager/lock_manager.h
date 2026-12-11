@@ -163,8 +163,11 @@ private:
     bool named_fast_path_{false};
     std::atomic<std::uint64_t> shard_hits_{0}, shard_mutex_acquires_{0};
     std::atomic<std::uint64_t> named_lock_calls_{0}, named_shard_mutex_acquires_{0};
-    mutable std::mutex txn_shards_mutex_;
-    mutable std::unordered_map<txnid_t, TxnRecord> txn_records_;
+    struct alignas(64) TxnPartition {
+        std::mutex mutex;
+        std::unordered_map<txnid_t, TxnRecord> records;
+    };
+    mutable std::array<TxnPartition, kLocalLockShards> txn_partitions_;
 };
 
 // Opt-in fast manager used by the Kimura runner. LocalNativePolicyClient

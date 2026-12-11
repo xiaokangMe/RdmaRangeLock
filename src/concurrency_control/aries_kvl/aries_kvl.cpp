@@ -2,14 +2,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <condition_variable>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <set>
 #include <shared_mutex>
 #include <stdexcept>
-#include <unordered_map>
 #include <utility>
 
 namespace rrl::aries {
@@ -31,13 +32,26 @@ struct Reply {Status status;std::optional<Holding> previous;};
 
 // Online lock names; no trace, endpoint partition, interval scan or key universe.
 // Transactions wait only in this manager, never with page latches held.
-struct Locks {
+struct alignas(64) LockPartition {
     std::mutex mutex;
     std::condition_variable changed;
-    std::map<Name,std::map<txnid_t,Holding>> table;
+    struct NameHash {
+        std::size_t operator()(const Name& name) const noexcept {
+            return std::hash<std::uint64_t>{}(name.key) ^
+                   (std::size_t(name.kind) * 0x9e3779b9U);
+        }
+    };
+    std::unordered_map<Name,std::map<txnid_t,Holding>,NameHash> table;
     std::map<txnid_t,std::set<Name>> owned;
     std::map<txnid_t,std::set<txnid_t>> waiting;
-    std::size_t peak{0};
+    struct Counts {
+        std::atomic<std::size_t> live{0}, peak{0};
+        void added() {
+            const auto n=live.fetch_add(1,std::memory_order_relaxed)+1;
+            auto previous=peak.load(std::memory_order_relaxed);
+            while(previous<n && !peak.compare_exchange_weak(previous,n,std::memory_order_relaxed)) {}
+        }
+    };
     // Same wait-policy dimension as the generic lock manager, so ARIES/KVL can be
     // measured under no-wait / wait-die / wound-wait like every other protocol.
     WaitPolicy policy{WaitPolicy::WaitDie};
@@ -51,7 +65,7 @@ struct Locks {
         for(auto next:found->second)if(next==target || cycle(next,target,seen))return true;
         return false;
     }
-    Reply request(txnid_t txn,Name name,LockMode mode,Duration duration,bool conditional,Clock::time_point deadline) {
+    Reply request(Counts& counts,txnid_t txn,Name name,LockMode mode,Duration duration,bool conditional,Clock::time_point deadline) {
         ++requests;if(duration==Duration::Instant)++instants;
         std::unique_lock<std::mutex> guard(mutex);
         auto old=[&]()->std::optional<Holding> {
@@ -72,7 +86,9 @@ struct Locks {
                 // Instant means compatibility test only, not grant then release.
                 if(duration!=Duration::Instant) {
                     const auto keep=old && old->duration==Duration::Commit?Duration::Commit:duration;
-                    table[name][txn]={result,keep};owned[txn].insert(name);peak=std::max(peak,table.size());
+                    auto entry=table.try_emplace(name);
+                    if(entry.second)counts.added();
+                    entry.first->second[txn]={result,keep};owned[txn].insert(name);
                 }
                 return {Status::Ok,old};
             }
@@ -100,27 +116,32 @@ struct Locks {
             changed.wait_until(guard,std::chrono::system_clock::now()+remaining);
         }
     }
-    void restore(txnid_t txn,Name name,std::optional<Holding> prior) {
+    void restore(Counts& counts,txnid_t txn,Name name,std::optional<Holding> prior) {
         std::lock_guard<std::mutex> guard(mutex);
         auto resource=table.find(name);
-        if(prior) {table[name][txn]=*prior;owned[txn].insert(name);}
+        if(prior) {
+            auto entry=table.try_emplace(name);
+            if(entry.second)counts.added();
+            entry.first->second[txn]=*prior;owned[txn].insert(name);
+        }
         else if(resource!=table.end()) {
-            resource->second.erase(txn);if(resource->second.empty())table.erase(resource);
+            resource->second.erase(txn);if(resource->second.empty()){table.erase(resource);counts.live.fetch_sub(1,std::memory_order_relaxed);}
             auto own=owned.find(txn);if(own!=owned.end()) {own->second.erase(name);if(own->second.empty())owned.erase(own);}
         }
-        changed.notify_all();
+        if(!waiting.empty()) changed.notify_all();
     }
-    void finish(txnid_t txn) {
+    void finish(Counts& counts,txnid_t txn) {
         std::lock_guard<std::mutex> guard(mutex);
         const auto own=owned.find(txn);
         if(own!=owned.end()) {
             for(const auto& name:own->second) {
                 auto resource=table.find(name);
-                if(resource!=table.end()) {resource->second.erase(txn);if(resource->second.empty())table.erase(resource);}
+                if(resource!=table.end()) {resource->second.erase(txn);if(resource->second.empty()){table.erase(resource);counts.live.fetch_sub(1,std::memory_order_relaxed);}}
             }
             owned.erase(own);
         }
-        waiting.erase(txn);wounded.erase(txn);changed.notify_all();
+        waiting.erase(txn);wounded.erase(txn);
+        if(!waiting.empty()) changed.notify_all();
     }
     std::optional<LockMode> held(txnid_t txn,Name name) {
         std::lock_guard<std::mutex> guard(mutex);
@@ -180,6 +201,8 @@ struct Index::Transaction::State {
     bool active{true};
     unsigned page_latches{0};
     std::vector<Undo> undo;
+    Page* cursor_page{nullptr};
+    std::uint64_t lock_partitions{0};
 };
 
 struct Index::Impl {
@@ -191,7 +214,32 @@ struct Index::Impl {
     std::mutex page_directory;
     Page* root;
     std::shared_mutex tree_latch; // only SMOs request X; ordinary actions never take S
-    Locks locks;
+    static constexpr unsigned partition_count=64;
+    std::array<LockPartition,partition_count> locks;
+    LockPartition::Counts lock_counts;
+    const WaitPolicy wait_policy;
+    unsigned partition(Name name) const {
+        // Wound notifications can cross names, so keep their wait graph together.
+        if(wait_policy==WaitPolicy::WoundWait)return 0;
+        auto hash=std::uint64_t(LockPartition::NameHash{}(name));
+        hash=(hash^(hash>>30))*0xbf58476d1ce4e5b9ULL;
+        return (hash^(hash>>27))%partition_count;
+    }
+    Reply request(Transaction::State& tx,Name name,LockMode mode,Duration duration,
+                  bool conditional,Clock::time_point deadline) {
+        const unsigned id=partition(name);
+        tx.lock_partitions|=std::uint64_t{1}<<id;
+        return locks[id].request(lock_counts,tx.id,name,mode,duration,conditional,deadline);
+    }
+    void finish(Transaction::State& tx) {
+        auto mask=tx.lock_partitions;
+        while(mask) {
+            const auto id=__builtin_ctzll(mask);
+            locks[id].finish(lock_counts,tx.id);
+            mask&=mask-1;
+        }
+        tx.lock_partitions=0;
+    }
     std::atomic<txnid_t> next_txn{1};
     std::atomic<std::size_t> records{0},max_latches{0};
     std::atomic<std::uint64_t> revalidations{0},replications{0},splits{0},page_deletes{0};
@@ -199,8 +247,8 @@ struct Index::Impl {
     std::function<void(const Event&)> observer;
     using State=Transaction::State;
 
-    Impl(std::size_t o,bool u,std::chrono::milliseconds t,WaitPolicy p):order(o),unique(u),timeout(t) {
-        locks.policy=p;
+    Impl(std::size_t o,bool u,std::chrono::milliseconds t,WaitPolicy p):order(o),unique(u),timeout(t),wait_policy(p) {
+        for(auto& part:locks)part.policy=p;
         if(o<4 || t.count()<=0)throw std::invalid_argument("ARIES/KVL order >= 4 and positive lock timeout required");
         root=make_page(true);
     }
@@ -301,13 +349,13 @@ struct Index::Impl {
         }
     }
     Reply conditional(State& tx,Name name,LockMode mode,Duration duration,Page* page) {
-        auto reply=locks.request(tx.id,name,mode,duration,true,Clock::now());
+        auto reply=request(tx,name,mode,duration,true,Clock::now());
         event(tx,Phase::ConditionalLock,name,page,mode,duration);return reply;
     }
     Status wait(State& tx,Name name,LockMode mode,Duration duration,std::optional<Temporary>& temporary) {
         if(tx.page_latches)throw std::logic_error("transaction lock wait with page latch held");
         event(tx,Phase::ReleaseForWait,name,nullptr,mode,duration);
-        const auto reply=locks.request(tx.id,name,mode,duration,false,Clock::now()+timeout);
+        const auto reply=request(tx,name,mode,duration,false,Clock::now()+timeout);
         if(reply.status==Status::Ok) {
             if(duration==Duration::Manual)temporary=Temporary{name,reply.previous};
             event(tx,Phase::WaitGranted,name,nullptr,mode,duration);
@@ -315,7 +363,7 @@ struct Index::Impl {
         return reply.status;
     }
     void drop_temporary(State& tx,std::optional<Temporary>& temporary) {
-        if(temporary){locks.restore(tx.id,temporary->name,temporary->prior);temporary.reset();}
+        if(temporary){locks[partition(temporary->name)].restore(lock_counts,tx.id,temporary->name,temporary->prior);temporary.reset();}
     }
     Status record_x(State& tx,rid_t rid) {
         std::optional<Temporary> unused;
@@ -745,7 +793,7 @@ Index::Transaction::~Transaction() {
             it->kind==Undo::Delete?tx.index->insert(tx,it->entry,true):tx.index->restore_value(tx,it->entry);
         if(status!=Status::Ok)std::terminate();
     }
-    tx.index->locks.finish(tx.id);tx.active=false;
+    tx.index->finish(tx);tx.active=false;
 }
 txnid_t Index::Transaction::id() const {return state_->id;}
 bool Index::Transaction::active() const {return state_->active;}
@@ -757,7 +805,7 @@ std::unique_ptr<Index::Transaction> Index::begin() {
 }
 Status Index::commit(Transaction& transaction) {
     if(!impl_->valid(transaction))return Status::Invalid;
-    auto& tx=*transaction.state_;tx.undo.clear();impl_->locks.finish(tx.id);tx.active=false;return Status::Ok;
+    auto& tx=*transaction.state_;tx.undo.clear();impl_->finish(tx);tx.active=false;return Status::Ok;
 }
 Status Index::abort(Transaction& transaction) {
     if(!impl_->valid(transaction))return Status::Invalid;
@@ -767,7 +815,7 @@ Status Index::abort(Transaction& transaction) {
             it->kind==Undo::Delete?impl_->insert(tx,it->entry,true):impl_->restore_value(tx,it->entry);
         if(status!=Status::Ok)throw std::logic_error("logical undo failed");
     }
-    tx.undo.clear();impl_->locks.finish(tx.id);tx.active=false;return Status::Ok;
+    tx.undo.clear();impl_->finish(tx);tx.active=false;return Status::Ok;
 }
 Status Index::insert(Transaction& tx,Entry entry) {return impl_->valid(tx)?impl_->insert(*tx.state_,entry):Status::Invalid;}
 Status Index::erase(Transaction& tx,idx_key_t key,rid_t rid) {return impl_->valid(tx)?impl_->erase(*tx.state_,{key,rid,0}):Status::Invalid;}
@@ -800,12 +848,14 @@ Status Index::next(Transaction& transaction,Cursor& cursor,Entry& result) {
     if(impl_->unique && cursor.stop==Stop::Equal && cursor.current.key==cursor.stop_key) {cursor.done=true;return Status::NotFound;}
     auto& tx=*transaction.state_;
     // Page pointers never dangle, even after physical page deletion.
-    Page* page=nullptr;
-    {
+    Page* page=tx.cursor_page;
+    if(!page || page->id!=cursor.page) {
         // Directory synchronization is not the tree's SMO latch and is released
         // before taking a page latch. Page addresses remain stable after retire.
         std::lock_guard<std::mutex> directory(impl_->page_directory);
-        if(cursor.page && cursor.page<=impl_->pages.size())page=impl_->pages[cursor.page-1].get();
+        page=cursor.page && cursor.page<=impl_->pages.size()
+            ? impl_->pages[cursor.page-1].get() : nullptr;
+        tx.cursor_page=page;
     }
         if(page) {
         Hold first(page,false,tx.page_latches,impl_->max_latches),second;
@@ -915,14 +965,19 @@ std::size_t Index::height() const {
     std::size_t height=1;auto* page=impl_->root;while(!page->leaf){++height;page=page->children.front();}return height;
 }
 Metrics Index::metrics() const {
-    Metrics m;m.lock_requests=impl_->locks.requests;m.instant_requests=impl_->locks.instants;m.lock_waits=impl_->locks.waits;
+    Metrics m;
+    for(const auto& part:impl_->locks) {
+        m.lock_requests+=part.requests.load();m.instant_requests+=part.instants.load();
+        m.lock_waits+=part.waits.load();m.wounds+=part.wounds.load();m.wound_aborts+=part.wound_aborts.load();
+    }
     m.revalidations=impl_->revalidations;m.replications=impl_->replications;m.splits=impl_->splits;m.page_deletes=impl_->page_deletes;
     m.physical_inserts=impl_->inserts;m.physical_deletes=impl_->deletes;m.undo_actions=impl_->undos;
     m.cursor_fast=impl_->cursor_fast;m.cursor_repositions=impl_->cursor_repositions;m.max_page_latches=impl_->max_latches;
-    std::lock_guard<std::mutex> held(impl_->locks.mutex);m.live_lock_names=impl_->locks.table.size();m.peak_lock_names=impl_->locks.peak;return m;
+    m.live_lock_names=impl_->lock_counts.live.load();m.peak_lock_names=impl_->lock_counts.peak.load();return m;
 }
 std::optional<LockMode> Index::held_key(const Transaction& tx,idx_key_t key,bool eof) const {
-    return impl_->locks.held(tx.id(),eof?eof_name():key_name(key));
+    const auto name=eof?eof_name():key_name(key);
+    return impl_->locks[impl_->partition(name)].held(tx.id(),name);
 }
 void Index::set_observer(std::function<void(const Event&)> observer) {impl_->observer=std::move(observer);}
 } // namespace rrl::aries

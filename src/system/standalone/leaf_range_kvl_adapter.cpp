@@ -1,3 +1,4 @@
+#include "txn/attempt_window.h"
 #include "concurrency_control/leaf_range_kvl/leaf_range_kvl.h"
 #include "workload/workload.h"
 #include "system/standalone/kvl_adapter.h"
@@ -64,6 +65,7 @@ Trace convert_trace(const rrl::WorkloadTrace& source) {
 
 struct Stats {
     std::uint64_t commits = 0, late_commits = 0, attempts = 0;
+    std::uint64_t aborted = 0, late_aborts = 0;
     std::uint64_t conflicts = 0, exhausted = 0, unfinished = 0, errors = 0;
     std::uint64_t wound_aborts = 0;
     std::uint64_t scans = 0, inserts = 0, late_inserts = 0, rows = 0, checksum = 0;
@@ -71,6 +73,7 @@ struct Stats {
     Stats& operator+=(const Stats& x) {
 #define SUM(f) f += x.f
         SUM(commits); SUM(late_commits); SUM(attempts); SUM(conflicts); SUM(exhausted);
+        SUM(aborted); SUM(late_aborts);
         SUM(unfinished); SUM(errors); SUM(wound_aborts);
         SUM(scans); SUM(inserts); SUM(late_inserts);
         SUM(rows); SUM(checksum);
@@ -100,32 +103,25 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
         workers.emplace_back([&, id] {
             ++ready;
             while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-            rrl::TransactionTrace outstanding_stream_txn;
-            bool stream_insert_reserved=false;
+
             try {
                 auto& s = local[id];
                 std::size_t pos = id;
                 std::vector<Entry> scan_rows;
-                while (Clock::now() < deadline) {
-                    auto& streamed=outstanding_stream_txn;
+                rrl::run_transactions(stream,id,deadline,[]{return true;},[&](const rrl::TransactionTrace* request) {
                     std::vector<Op> streamed_operations;
                     const std::vector<Op>* operations=nullptr;
-                    if(stream) {
-                        if(!stream->next(id,streamed,deadline))break;
-                        stream_insert_reserved=!streamed.operations.empty() && streamed.operations.front().kind==rrl::OperationKind::Insert;
-                        streamed_operations=convert_transaction(streamed);
+                    if(request) {
+                    streamed_operations=convert_transaction(*request);
                         operations=&streamed_operations;
                     } else operations=&trace[pos];
                     const auto& ops=*operations;
                     const auto rid_base = rid.fetch_add(ops.size(), std::memory_order_relaxed);
                     bool done = false, committed = false;
-                    for (unsigned attempt = 0; attempt < c.max_attempts; ++attempt) {
-                        if (Clock::now() >= deadline) {
-                            ++s.unfinished;
-                            done = true;
-                            break;
-                        }
-                        auto tx = index.begin(stream ? streamed.txn_id : ages[pos]);
+                    unsigned attempts = 0;
+                    rrl::AttemptWindow{deadline,c.max_attempts}.run([&](std::uint64_t, Clock::time_point) {
+                        ++attempts;
+                        auto tx = index.begin(request ? request->txn_id : ages[pos]);
                         ++s.attempts;
                         Status status = Status::Ok;
                         bool expired = false;
@@ -158,14 +154,15 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                         if (status == Status::Ok && !expired && Clock::now() < deadline) {
                             const auto commit_status = index.commit(*tx);
                             if (commit_status == Status::Conflict) {
+                                if (Clock::now() < deadline) ++s.aborted; else ++s.late_aborts;
                                 ++s.conflicts;
                                 if (Clock::now() >= deadline) {
                                     ++s.unfinished;
                                     done = true;
-                                    break;
+                                    return false;
                                 }
                                 std::this_thread::yield();
-                                continue;
+                                return true;
                             }
                             if (commit_status != Status::Ok)
                                 throw std::runtime_error("commit failed");
@@ -181,10 +178,11 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                                 s.late_inserts += inserts;
                             }
                             done = true;
-                            break;
+                            return false;
                         }
                         if (index.abort(*tx) != Status::Ok)
                             throw std::runtime_error("abort failed");
+                        if (Clock::now() < deadline) ++s.aborted; else ++s.late_aborts;
                         if (status == Status::Conflict) ++s.conflicts;
                         else if (status != Status::Ok) {
                             ++s.errors;
@@ -194,22 +192,18 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                         if (expired || Clock::now() >= deadline) {
                             ++s.unfinished;
                             done = true;
-                            break;
+                            return false;
                         }
                         std::this_thread::yield();
-                    }
-                    if(stream) {
-                        stream->complete(id,streamed,committed);
-                        stream_insert_reserved=false;
-                    }
+                        return true;
+                    });
+                    if (!done && attempts < c.max_attempts) { ++s.unfinished; done = true; }
                     if (!done) ++s.exhausted;
                     pos += c.threads;
                     if (pos >= trace.size()) pos = id;
-                }
+                    return committed;
+                });
             } catch (...) {
-                if(stream_insert_reserved && stream) {
-                    try {stream->complete(id,outstanding_stream_txn,false);} catch(...) {}
-                }
                 exceptions[id] = std::current_exception();
             }
         });
@@ -232,6 +226,7 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
 void stats_json(const Stats& s) {
     std::cout << "{\"commits\":" << s.commits << ",\"tps\":" << s.commits / s.elapsed
               << ",\"late_commits\":" << s.late_commits << ",\"attempts\":" << s.attempts
+              << ",\"aborted\":" << s.aborted << ",\"late_aborts\":" << s.late_aborts
               << ",\"conflicts\":" << s.conflicts << ",\"wound_aborts\":" << s.wound_aborts
               << ",\"exhausted\":" << s.exhausted
               << ",\"unfinished\":" << s.unfinished << ",\"errors\":" << s.errors

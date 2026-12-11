@@ -384,7 +384,7 @@ static int run(int argc, char** argv) {
         std::cout << ",data_backend,data_rdma_operations,data_read_bytes,data_write_bytes,data_latch_wait_ns,coroutines,active_contexts,warmup_seconds,warmup_committed,warmup_aborted,warmup_elapsed_ns,coroutine_switches_total,state_rdma_operations,hierarchy_layout,native_object_locks,hierarchy_behavior,isolation_semantics,deneva_early_inserts,deneva_early_unlocks,deneva_split_aborts,deneva_partial_write_aborts,execution_mode";
         std::cout << ",hierarchy_index_paths,hierarchy_read_path";
         std::cout << ",hierarchy_escalation_threshold,hierarchy_deescalate_after,escalation_attempts,escalations,escalation_failures,deescalation_attempts,deescalations,deescalation_failures";
-        std::cout << ",trace_zipf_theta,trace_key_count,trace_transaction_count,configured_transaction_count,trace_operations_per_transaction,trace_range_length,trace_seed,trace_ycsb_unique_keys,trace_key_distribution,trace_scan_semantics,trace_request_distribution,trace_hotspot_data_fraction,trace_hotspot_opn_fraction,ycsb_insert_behavior,trace_key_scale,index_entries_final,trace_transaction_source";
+        std::cout << ",trace_zipf_theta,trace_key_count,trace_transaction_count,configured_transaction_count,trace_operations_per_transaction,trace_range_length,trace_seed,trace_ycsb_unique_keys,trace_key_distribution,trace_scan_semantics,trace_request_distribution,trace_hotspot_data_fraction,trace_hotspot_opn_fraction,ycsb_insert_behavior,trace_key_scale,index_entries_final,trace_transaction_source,late_commits,late_aborts";
         std::cout << ",rdma_lock_slots_per_shard";
         for(std::size_t shard=0;shard<kRemoteLockShards;++shard)
             std::cout << ",rdma_lock_slot_peak_" << shard << ",rdma_lock_capacity_required_" << shard;
@@ -468,7 +468,7 @@ static int run(int argc, char** argv) {
                   << ',' << (official_ycsb_e(config.kind)?"sorted-key-count-limited":is_ycsb_e(config.kind)?"fixed-key-width-clipped":"not-applicable")
                   << ',' << config.request_distribution << ',' << config.hotspot_data_fraction << ',' << config.hotspot_opn_fraction
                   << ',' << (deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ',' << workload_key_scale(config) << ',' << index->size()
-                  << ',' << (official_stream ? "generated-stream" : "finite-trace");
+                  << ',' << (official_stream ? "generated-stream" : "finite-trace") << ',' << stats.late_commits << ',' << stats.late_aborts;
         std::cout << ',' << rdma_diag.slots_per_shard;
         for(std::size_t shard=0;shard<kRemoteLockShards;++shard)
             std::cout << ',' << rdma_diag.slot_peaks[shard] << ',' << rdma_diag.capacity_required[shard];

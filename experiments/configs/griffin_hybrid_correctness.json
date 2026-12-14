@@ -1,7 +1,7 @@
 {
   "workload": "ycsb-e",
   "index": "griffin",
-  "cc": "griffin-pl",
+  "cc": "griffin",
   "key_count": 128,
   "transaction_count": 96,
   "operations_per_transaction": 4,

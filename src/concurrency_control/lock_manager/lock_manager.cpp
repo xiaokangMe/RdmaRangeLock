@@ -267,11 +267,11 @@ std::uint32_t LockManager::find_named_id(Shard& shard, idx_key_t name, txnid_t t
 }
 
 void LockManager::remember_named(txnid_t txn_id, const std::uint8_t* owners,
-                                 const std::uint32_t* ids, std::size_t count) {
-    if (!count) return;
+                                 const std::uint32_t* ids, std::size_t count, std::uint32_t mask) {
     auto& partition = txn_partitions_[txn_id % txn_partitions_.size()];
     std::lock_guard<std::mutex> guard(partition.mutex);
     auto& record = partition.records[txn_id];
+    record.shard_mask |= mask;
     for (std::size_t i = 0; i < count; ++i) {
         const std::size_t owner = owners[i];
         NamedNode& node = shards_[owner].nodes[ids[i] - 1];
@@ -333,13 +333,9 @@ RC LockManager::lock_named_single(txnid_t txn_id, LockMode mode, const KeyRangeE
         }
         named_lock_calls_.fetch_add(1, std::memory_order_relaxed);
         shard_hits_.fetch_add(1, std::memory_order_relaxed);
-        if (fresh) {
-            const std::uint8_t owner = static_cast<std::uint8_t>(id);
-            remember_named(txn_id, &owner, &fresh, 1);
-        }
+        const auto owner = static_cast<std::uint8_t>(id);
+        remember_named(txn_id, &owner, &fresh, fresh ? 1 : 0, 1u << id);
     }
-    const std::size_t ids[1] = {id};
-    remember_shards(txn_id, ids, 1);
     return RCOK;
 }
 
@@ -353,12 +349,11 @@ RC LockManager::lock_named_batch(txnid_t txn_id, LockMode mode,
     std::uint32_t mask = 0;
     for (const auto& range : ranges) mask |= 1u << shard_for_key(range.name_key);
     std::array<std::unique_lock<std::mutex>, kLocalLockShards> guards;
-    std::array<std::size_t, kLocalLockShards> involved{};
     std::size_t involved_count = 0;
     for (std::size_t id = 0; id < kLocalLockShards; ++id) {
         if (!(mask & (1u << id))) continue;
         guards[id] = std::unique_lock<std::mutex>(shards_[id].mutex);
-        involved[involved_count++] = id;
+        ++involved_count;
     }
     shard_mutex_acquires_.fetch_add(involved_count, std::memory_order_relaxed);
     named_shard_mutex_acquires_.fetch_add(involved_count, std::memory_order_relaxed);
@@ -388,9 +383,7 @@ RC LockManager::lock_named_batch(txnid_t txn_id, LockMode mode,
     }
     if (blocked) return AbortConflict;
 
-    // New nodes are queued and threaded onto the per-transaction chain only
-    // after the shard mutexes drop: the global record mutex is never nested
-    // inside a shard mutex, so the two can never form a deadlock cycle.
+    // Link nodes while their resource shards still protect the node pools.
     static thread_local std::vector<std::uint32_t> fresh_ids;
     static thread_local std::vector<std::uint8_t> fresh_owners;
     fresh_ids.clear();
@@ -418,16 +411,13 @@ RC LockManager::lock_named_batch(txnid_t txn_id, LockMode mode,
     }
     named_lock_calls_.fetch_add(ranges.size(), std::memory_order_relaxed);
     shard_hits_.fetch_add(ranges.size(), std::memory_order_relaxed);
-    remember_named(txn_id, fresh_owners.data(), fresh_ids.data(), fresh_ids.size());
-    for (auto& guard : guards)
-        if (guard.owns_lock()) guard.unlock();
-    remember_shards(txn_id, involved.data(), involved_count);
+    remember_named(txn_id, fresh_owners.data(), fresh_ids.data(), fresh_ids.size(), mask);
     return RCOK;
 }
 
 RC LockManager::lock(txnid_t txn_id, LockMode mode, const KeyRangeEnt& range,
                      LockKind kind, std::vector<txnid_t>* conflicts) {
-    if (!txn_id || !valid_lock_mode_for_kind(mode,kind) || kind>LockKind::GraefeKeyRange ||
+    if (!txn_id || !valid_lock_mode_for_kind(mode,kind) || kind>LockKind::PrecisionWrite ||
         range.empty() || !range.valid() || !valid_precision_request(mode,kind,range)) return ERROR;
     if (conflicts) conflicts->clear();
     if (named_eligible(range, kind, mode)) return lock_named_single(txn_id, mode, range, kind, conflicts);

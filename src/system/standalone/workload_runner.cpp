@@ -1,5 +1,6 @@
 #include "system/standalone/workload_runner.h"
 #include "txn/workload.h"
+#include "concurrency_control/lock_manager/stream_key_locks.h"
 #include "system/standalone/kvl_adapter.h"
 #include "txn/record_workload.h"
 #include "concurrency_control/lock_manager/record_lock_table.h"
@@ -73,8 +74,6 @@ static int run(int argc, char** argv) {
     if(measured && official_ycsb_e(config.kind))
         official_stream=std::make_unique<OfficialYcsbEStream>(config,config.threads*policy.coroutines);
     policy.official_ycsb_e_stream=official_stream.get();
-    if (cc == "aries-kvl")
-        return run_aries_kvl_adapter(trace, config, policy, order, official_stream.get());
     const bool deneva_single =
         cc == "deneva-single-range-lock" ||
         cc == "deneva-single-leaf-range-kvl" ||
@@ -113,9 +112,14 @@ static int run(int argc, char** argv) {
             if(slot<queue.size())ordered.push_back(std::move(queue[slot]));
         trace=WorkloadTrace::from_transactions(trace.config(),std::move(ordered));
     }
+    if (cc == "aries-kvl" && index_name != "v2")
+        throw std::invalid_argument("ARIES/KVL shared-index execution requires --index v2");
     StandaloneIndexSet indexes(index_name, order, config, policy, extra, trace,
                                 rdma_host, data_port, tree_timeout);
     BTreeIndex* index = &indexes.index();
+    if (cc == "aries-kvl")
+        return run_aries_kvl_adapter(*index, index_name, trace, config, policy, order,
+                                     official_stream.get());
     auto& griffin = indexes.griffin();
     auto& remote_index = indexes.rdma_index();
     auto& remote_rolex_index = indexes.remote_rolex_index();
@@ -150,6 +154,10 @@ static int run(int argc, char** argv) {
     const bool compact_supported=!streamed_ycsb_e && cc=="record-2pl" && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         record_contexts && record_contexts<=RecordLockTable::max_contexts;
+    const bool stream_slots = streamed_ycsb_e && composite_key && policy.named_fast_locks &&
+        policy.stream_key_slots && index_name=="v2" && !policy.shared_local_state &&
+        policy.coordinator_host.empty() && !policy.txn_state_port && record_contexts &&
+        policy.wait_policy==WaitPolicy::NoWait;
     const bool compact_record=compact_supported && policy.record_lock_table!="generic";
     const bool compact_key_supported=!streamed_ycsb_e && (classic_key || cc=="graefe-modes") && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
@@ -213,7 +221,7 @@ static int run(int argc, char** argv) {
             plain == "next-key" ? PolicyProtocol::NextKey : plain == "prior-key" ? PolicyProtocol::PriorKey : plain == "lomet-krl" ? PolicyProtocol::LometKrl :
             plain == "graefe-modes" ? PolicyProtocol::GraefeModes : plain == "predicate" ? PolicyProtocol::Predicate :
             plain == "exact-range" ? PolicyProtocol::ExactRange : plain == "precision-lock" ? PolicyProtocol::Precision :
-            plain == "griffin-pl" ? PolicyProtocol::Griffin : plain == "citron" ? PolicyProtocol::Predicate : PolicyProtocol::Hierarchy;
+            (plain == "griffin" || plain == "griffin-pl") ? PolicyProtocol::Griffin : plain == "citron" ? PolicyProtocol::Predicate : PolicyProtocol::Hierarchy;
         if(compact_record) {
             policy.measurement_begin=[&]{snapshot_data();};
             stats=run_compact_record_workload(*index,trace,policy);
@@ -305,7 +313,14 @@ static int run(int argc, char** argv) {
             }
             rdma_failure=locks.last_failure(); rdma_failure_shard=locks.last_failure_shard();
         } else {
-            if (policy.named_fast_locks &&
+            if (stream_slots) {
+                const auto kind = policy.protocol == PolicyProtocol::LometKrl ?
+                    LockKind::LometKeyRange : LockKind::GraefeKeyRange;
+                StreamKeyLocks locks(record_contexts, kind,
+                    std::min<std::size_t>(config.range_length, 256) + 2);
+                stats = run_policy_workload(*index, locks, trace, policy);
+                if (locks.get_lock_count()) ++stats.lock_release_failures;
+            } else if (policy.named_fast_locks &&
                 (policy.protocol == PolicyProtocol::LometKrl ||
                  policy.protocol == PolicyProtocol::GraefeModes)) {
                 NamedFastLockManager locks;
@@ -444,7 +459,7 @@ static int run(int argc, char** argv) {
             for (const auto* q : {&m.successful_attempt,&m.logical_completion,&m.lock_wait,&m.lock_call,&m.release})
                 std::cout << ',' << q->count << ',' << q->total_ns << ',' << q->p50_ns << ',' << q->p95_ns << ',' << q->p99_ns << ',' << q->p999_ns << ',' << q->max_ns;
         }
-        std::cout << ',' << (index_name=="rdma"?"shared-rdma":index_name=="rolex-rdma"?"remote-rolex-rdma":"local") << ',' << data_ops << ',' << data_reads
+        std::cout << ',' << (index_name=="rdma"?"shared-rdma":index_name=="rolex-one-sided"?"rolex-one-sided":index_name=="rolex-rdma"?"remote-rolex-rdma":"local") << ',' << data_ops << ',' << data_reads
                   << ',' << data_writes << ',' << data_wait
                   << ',' << policy.coroutines << ',' << std::min(config.threads*policy.coroutines,config.transaction_count)
                   << ',' << policy.warmup_seconds << ',' << stats.policy.warmup_committed << ',' << stats.policy.warmup_aborted
@@ -514,7 +529,7 @@ static int run(int argc, char** argv) {
                   << ',' << (compact_exact?stats.policy.exact_plan_bytes:0)
                   << ',' << (compact_exact?(policy.exact_latency?1:0):1)
                   << ',' << (compact_exact?(policy.exact_statistics?1:0):1);
-        std::cout << ',' << (key_range_protocol?(compact_key?"compact":"generic"):"not-applicable")
+        std::cout << ',' << (key_range_protocol?(stream_slots?"stream-slots":compact_key?"compact":"generic"):"not-applicable")
                   << ',' << (compact_key?stats.policy.record_lock_bytes:0)
                   << ',' << (compact_key?stats.policy.record_directory_bytes:0)
                   << ',' << (compact_key?stats.policy.record_state_bytes:0)
@@ -538,7 +553,7 @@ static int run(int argc, char** argv) {
             <<",hierarchy_lock_bytes="<<((compact_hierarchy||compact_leaf)?stats.policy.hierarchy_lock_bytes:0)
             <<",hierarchy_lease_bytes="<<stats.policy.hierarchy_lease_bytes
             <<",hierarchy_implicit_root="<<policy.hierarchy_implicit_root<<",hierarchy_padded="<<policy.hierarchy_padded<<"\n";
-        if(key_range_protocol)std::cout<<"key_lock_table="<<(compact_key?"compact":"generic")
+        if(key_range_protocol)std::cout<<"key_lock_table="<<(stream_slots?"stream-slots":compact_key?"compact":"generic")
             <<",key_lock_bytes="<<(compact_key?stats.policy.record_lock_bytes:0)
             <<",key_directory_bytes="<<(compact_key?stats.policy.record_directory_bytes:0)
             <<",key_held_capacity_bytes="<<(compact_key?stats.policy.record_held_bytes:0)
@@ -579,7 +594,7 @@ static int run(int argc, char** argv) {
                       << ",rolex_build_ns=" << rolex_diag.build_ns
                       << ",rolex_mapping=" << rolex_diag.mapping << "\n";
         std::cout << "execution_mode=" << (measured?(policy.use_coroutines?"coroutines":"threads"):"threads") << "\n";
-        std::cout << "data_backend=" << (index_name=="rdma"?"shared-rdma":index_name=="rolex-rdma"?"remote-rolex-rdma":"local")
+        std::cout << "data_backend=" << (index_name=="rdma"?"shared-rdma":index_name=="rolex-one-sided"?"rolex-one-sided":index_name=="rolex-rdma"?"remote-rolex-rdma":"local")
                   << ",data_rdma_operations=" << data_ops << ",data_read_bytes=" << data_reads
                   << ",data_write_bytes=" << data_writes << ",data_latch_wait_ns=" << data_wait
                   << ",hierarchy_behavior=" << (policy.deneva_insert_behavior?"deneva":"strict")

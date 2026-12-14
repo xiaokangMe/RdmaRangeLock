@@ -78,9 +78,17 @@ void BTreeLatch::split_internal(Page& page, std::unique_ptr<Page>& right,
 // Only reached with the tree-wide guard held exclusively, so a plain
 // recursive descent is safe and no concurrent split can be observed.
 std::unique_ptr<BTreeLatch::Page> BTreeLatch::insert_recursive(
-    Page& page, idx_key_t key, void* value, idx_key_t& separator, bool duplicate) {
+    Page& page, idx_key_t key, void* value, idx_key_t& separator, bool duplicate,
+    const IndexInsertGuard* guard, bool* guard_failed) {
     std::unique_lock<std::shared_mutex> page_lock(page.latch);
     if (page.is_leaf) {
+        if (guard != nullptr) {
+            IndexKeyNeighbors neighbors;
+            if (!insertion_neighbors(page, key, neighbors) || !(*guard)(neighbors)) {
+                if (guard_failed != nullptr) *guard_failed = true;
+                return nullptr;
+            }
+        }
         const auto pos = duplicate ? std::upper_bound(page.keys.begin(), page.keys.end(), key) : std::lower_bound(page.keys.begin(), page.keys.end(), key);
         const std::size_t index = static_cast<std::size_t>(pos - page.keys.begin());
         if (!duplicate && pos != page.keys.end() && *pos == key) {
@@ -99,7 +107,8 @@ std::unique_ptr<BTreeLatch::Page> BTreeLatch::insert_recursive(
     const auto pos = std::upper_bound(page.keys.begin(), page.keys.end(), key);
     const std::size_t child_index = static_cast<std::size_t>(pos - page.keys.begin());
     idx_key_t child_separator = 0;
-    auto right_child = insert_recursive(*page.children[child_index], key, value, child_separator, duplicate);
+    auto right_child = insert_recursive(*page.children[child_index], key, value,
+                                        child_separator, duplicate, guard, guard_failed);
     if (right_child == nullptr) return nullptr;
     page.keys.insert(page.keys.begin() + static_cast<std::ptrdiff_t>(child_index), child_separator);
     page.children.insert(page.children.begin() + static_cast<std::ptrdiff_t>(child_index + 1), std::move(right_child));
@@ -121,10 +130,42 @@ RC BTreeLatch::insert_duplicate(idx_key_t key, void* value) {
     return insert_new(key, value, true);
 }
 
+RC BTreeLatch::insert_duplicate_guarded(idx_key_t key, void* value,
+                                        const IndexInsertGuard& guard) {
+    if (order_ == 0) return ERROR;
+    duplicates_.store(true, std::memory_order_relaxed);
+    return insert_new(key, value, true, &guard);
+}
+
+bool BTreeLatch::insertion_neighbors(Page& page, idx_key_t key,
+                                    IndexKeyNeighbors& neighbors) const {
+    neighbors = {};
+    const auto position = std::lower_bound(page.keys.begin(), page.keys.end(), key);
+    neighbors.present = position != page.keys.end() && *position == key;
+    if (neighbors.present) return true;
+
+    if (position != page.keys.end()) {
+        neighbors.successor = *position;
+        neighbors.has_successor = true;
+        return true;
+    }
+
+    Page* next = page.next;
+    if (next == nullptr) return true;
+    std::shared_lock<std::shared_mutex> next_lock(next->latch, std::try_to_lock);
+    if (!next_lock.owns_lock()) return false;
+    if (!next->keys.empty()) {
+        neighbors.successor = next->keys.front();
+        neighbors.has_successor = true;
+    }
+    return true;
+}
+
 // Inserts a key, or appends an equal key for a Deneva Insert. One shared-latch descent
 // plus an exclusive leaf latch covers the common case; a full leaf falls
 // through to the crabbing split path.
-RC BTreeLatch::insert_new(idx_key_t key, void* value, bool duplicate) {
+RC BTreeLatch::insert_new(idx_key_t key, void* value, bool duplicate,
+                          const IndexInsertGuard* guard) {
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::shared_lock<std::shared_mutex> root_shared(root_guard_);
         if (root_ == nullptr) break;
@@ -154,6 +195,11 @@ RC BTreeLatch::insert_new(idx_key_t key, void* value, bool duplicate) {
         if (!page->keys.empty() && key > page->keys.back()) continue;
         const auto pos = duplicate ? std::upper_bound(page->keys.begin(), page->keys.end(), key) : std::lower_bound(page->keys.begin(), page->keys.end(), key);
         const std::size_t index = static_cast<std::size_t>(pos - page->keys.begin());
+        if (guard != nullptr) {
+            IndexKeyNeighbors neighbors;
+            if (!insertion_neighbors(*page, key, neighbors)) continue;
+            if (!(*guard)(neighbors)) return Abort;
+        }
         if (!duplicate && pos != page->keys.end() && *pos == key) {
             page->values[index] = value;
             return RCOK;
@@ -166,10 +212,11 @@ RC BTreeLatch::insert_new(idx_key_t key, void* value, bool duplicate) {
         }
         break;  // leaf is full: fall through to the crabbing split path
     }
-    return insert_pessimistic(key, value, duplicate);
+    return insert_pessimistic(key, value, duplicate, guard);
 }
 
-RC BTreeLatch::insert_descent(idx_key_t key, void* value, bool duplicate) {
+RC BTreeLatch::insert_descent(idx_key_t key, void* value, bool duplicate,
+                              const IndexInsertGuard* guard) {
     std::shared_lock<std::shared_mutex> root_shared(root_guard_);
     if (root_ == nullptr) return WAIT;
 
@@ -200,6 +247,11 @@ RC BTreeLatch::insert_descent(idx_key_t key, void* value, bool duplicate) {
 
     const auto pos = duplicate ? std::upper_bound(page->keys.begin(), page->keys.end(), key) : std::lower_bound(page->keys.begin(), page->keys.end(), key);
     const std::size_t index = static_cast<std::size_t>(pos - page->keys.begin());
+    if (guard != nullptr) {
+        IndexKeyNeighbors neighbors;
+        if (!insertion_neighbors(*page, key, neighbors)) return WAIT;
+        if (!(*guard)(neighbors)) return Abort;
+    }
     if (!duplicate && pos != page->keys.end() && *pos == key) {
         page->values[index] = value;
         return RCOK;
@@ -231,7 +283,8 @@ RC BTreeLatch::insert_descent(idx_key_t key, void* value, bool duplicate) {
     return WAIT;
 }
 
-RC BTreeLatch::insert_pessimistic(idx_key_t key, void* value, bool duplicate) {
+RC BTreeLatch::insert_pessimistic(idx_key_t key, void* value, bool duplicate,
+                                  const IndexInsertGuard* guard) {
     // Root creation and root splits are the only structural steps that need the
     // tree-wide guard exclusively. Both are rare: the root gains one separator
     // per height increase.
@@ -251,6 +304,8 @@ RC BTreeLatch::insert_pessimistic(idx_key_t key, void* value, bool duplicate) {
         if (missing) {
             std::unique_lock<std::shared_mutex> exclusive(root_guard_);
             if (root_ == nullptr) {
+                IndexKeyNeighbors neighbors;
+                if (guard != nullptr && !(*guard)(neighbors)) return Abort;
                 auto page = make_page(true);
                 page->keys.push_back(key);
                 page->values.push_back(value);
@@ -262,25 +317,31 @@ RC BTreeLatch::insert_pessimistic(idx_key_t key, void* value, bool duplicate) {
         }
         if (full) {
             std::unique_lock<std::shared_mutex> exclusive(root_guard_);
-            return insert_forcing_root_split(key, value, duplicate);
+            return insert_forcing_root_split(key, value, duplicate, guard);
         }
-        const RC rc = insert_descent(key, value, duplicate);
+        const RC rc = insert_descent(key, value, duplicate, guard);
         if (rc != WAIT) return rc;
     }
     return ERROR;
 }
 
-RC BTreeLatch::insert_forcing_root_split(idx_key_t key, void* value, bool duplicate) {
+RC BTreeLatch::insert_forcing_root_split(idx_key_t key, void* value, bool duplicate,
+                                         const IndexInsertGuard* guard) {
     if (root_ == nullptr) {
         auto page = make_page(true);
         page->keys.push_back(key);
         page->values.push_back(value);
+        IndexKeyNeighbors neighbors;
+        if (guard != nullptr && !(*guard)(neighbors)) return Abort;
         root_ = std::move(page);
         size_.store(1, std::memory_order_relaxed);
         return RCOK;
     }
     idx_key_t separator = 0;
-    auto right = insert_recursive(*root_, key, value, separator, duplicate);
+    bool guard_failed = false;
+    auto right = insert_recursive(*root_, key, value, separator, duplicate,
+                                  guard, &guard_failed);
+    if (guard_failed) return Abort;
     if (right != nullptr) {
         auto new_root = make_page(false);
         new_root->keys.push_back(separator);
@@ -306,6 +367,10 @@ std::size_t BTreeLatch::page_slot(const Page& parent, const Page* child) {
 }
 
 RC BTreeLatch::erase(idx_key_t key) {
+    return erase_value(key, nullptr);
+}
+
+RC BTreeLatch::erase_value(idx_key_t key, void* expected_value) {
     if (order_ == 0) return Abort;
     // Erase is a cold path: no workload in this repository generates deletes.
     // Taking the tree-wide guard exclusively keeps unlink and root collapse
@@ -322,14 +387,49 @@ RC BTreeLatch::erase(idx_key_t key) {
     locks.emplace_back(page->latch);
     path.push_back(page);
     while (!page->is_leaf) {
-        const auto pos = std::upper_bound(page->keys.begin(), page->keys.end(), key);
+        const auto pos = expected_value != nullptr && duplicates_.load(std::memory_order_relaxed)
+            ? std::lower_bound(page->keys.begin(), page->keys.end(), key)
+            : std::upper_bound(page->keys.begin(), page->keys.end(), key);
         page = page->children[static_cast<std::size_t>(pos - page->keys.begin())].get();
         locks.emplace_back(page->latch);
         path.push_back(page);
     }
-    const auto pos = std::lower_bound(page->keys.begin(), page->keys.end(), key);
-    if (pos == page->keys.end() || *pos != key) return Abort;
-    const std::size_t index = static_cast<std::size_t>(pos - page->keys.begin());
+    auto pos = std::lower_bound(page->keys.begin(), page->keys.end(), key);
+    std::size_t index = static_cast<std::size_t>(pos - page->keys.begin());
+    if (expected_value == nullptr) {
+        if (pos == page->keys.end() || *pos != key) return Abort;
+    } else {
+        for (;;) {
+            if (pos != page->keys.end() && *pos == key) {
+                const auto last = std::upper_bound(pos, page->keys.end(), key);
+                while (pos != last && page->values[index] != expected_value) {
+                    ++pos;
+                    ++index;
+                }
+                if (pos != last) break;
+            }
+
+            Page* next = page->next;
+            if (next == nullptr || next->keys.empty() || next->keys.front() > key)
+                return Abort;
+            page = next;
+            pos = std::lower_bound(page->keys.begin(), page->keys.end(), key);
+            index = static_cast<std::size_t>(pos - page->keys.begin());
+        }
+
+        if (path.back() != page) {
+            locks.clear();
+            path.clear();
+            std::vector<Page*> ancestors;
+            for (Page* ancestor = page; ancestor != nullptr; ancestor = ancestor->parent)
+                ancestors.push_back(ancestor);
+            std::reverse(ancestors.begin(), ancestors.end());
+            for (Page* ancestor : ancestors) {
+                locks.emplace_back(ancestor->latch);
+                path.push_back(ancestor);
+            }
+        }
+    }
     page->keys.erase(pos);
     page->values.erase(page->values.begin() + static_cast<std::ptrdiff_t>(index));
     size_.fetch_sub(1, std::memory_order_relaxed);
@@ -463,6 +563,61 @@ void BTreeLatch::scan_range_into(const KeyRangeEnt& range, std::vector<KeyValue>
         page_lock = std::move(next_lock);
     }
     return;
+}
+
+bool BTreeLatch::visit_range_latched(const KeyRangeEnt& range,
+                                      const IndexRangeVisitor& visitor) const {
+    if (range.empty() || !range.valid()) return true;
+    std::shared_lock<std::shared_mutex> root_lock(root_guard_);
+    if (root_ == nullptr)
+        return visitor(nullptr, false) != IndexVisitDecision::Retry;
+
+    Page* page = root_.get();
+    std::shared_lock<std::shared_mutex> page_lock(page->latch);
+    while (!page->is_leaf) {
+        Page* child = range.has_start
+            ? page->children[static_cast<std::size_t>(
+                  (duplicates_.load(std::memory_order_relaxed)
+                       ? std::lower_bound(page->keys.begin(), page->keys.end(), range.StartKey)
+                       : std::upper_bound(page->keys.begin(), page->keys.end(), range.StartKey)) -
+                  page->keys.begin())].get()
+            : page->children.front().get();
+        std::shared_lock<std::shared_mutex> child_lock(child->latch);
+        page_lock.unlock();
+        page = child;
+        page_lock = std::move(child_lock);
+    }
+
+    std::size_t first = 0;
+    if (range.has_start) {
+        const auto position = range.start_bound == Bound::Closed
+            ? std::lower_bound(page->keys.begin(), page->keys.end(), range.StartKey)
+            : std::upper_bound(page->keys.begin(), page->keys.end(), range.StartKey);
+        first = static_cast<std::size_t>(position - page->keys.begin());
+    }
+
+    while (page != nullptr) {
+        for (std::size_t slot = first; slot < page->keys.size(); ++slot) {
+            const KeyValue candidate{page->keys[slot], page->values[slot]};
+            if (range_ended(range, candidate.key)) {
+                return visitor(&candidate, false) != IndexVisitDecision::Retry;
+            }
+            if (!range.contains(candidate.key)) continue;
+            const auto decision = visitor(&candidate, true);
+            if (decision == IndexVisitDecision::Retry) return false;
+            if (decision == IndexVisitDecision::Stop) return true;
+        }
+
+        first = 0;
+        Page* next = page->next;
+        if (next == nullptr) break;
+        std::shared_lock<std::shared_mutex> next_lock(next->latch);
+        page_lock.unlock();
+        page = next;
+        page_lock = std::move(next_lock);
+    }
+
+    return visitor(nullptr, false) != IndexVisitDecision::Retry;
 }
 
 bool BTreeLatch::validate_page(const Page* page, const Page* expected_parent,

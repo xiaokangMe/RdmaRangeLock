@@ -144,7 +144,7 @@ private:
     static std::uint32_t find_named_id(Shard& shard, idx_key_t name, txnid_t txn,
                                        LockKind kind, const KeyRangeEnt& range);
     void remember_named(txnid_t txn_id, const std::uint8_t* owners,
-                        const std::uint32_t* ids, std::size_t count);
+                        const std::uint32_t* ids, std::size_t count, std::uint32_t mask);
     bool named_eligible(const KeyRangeEnt& range, LockKind kind, LockMode mode) const;
     static void combine_named(Shard& shard, idx_key_t name, RangeLock& request);
     static void conflict_named(const Shard& shard, idx_key_t name, const RangeLock& request,

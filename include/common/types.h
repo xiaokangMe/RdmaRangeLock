@@ -75,6 +75,7 @@ enum class LockKind : std::uint8_t {
     GriffinUpdate,      // Griffin Lu: insert/delete membership key
     LometKeyRange,      // (RangeMode, KeyMode) on the next-key KRL
     GraefeKeyRange,     // (KeyMode, GapMode) on the prior key/gap unit
+    PrecisionWrite,     // Internal point X encoding the writer's implicit Lp + Lu
 };
 
 // Gray1976 Table 1: IS/IX/S/SIX/X. Microsoft SQL Server locking guide,

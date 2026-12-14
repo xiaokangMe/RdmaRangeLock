@@ -370,30 +370,71 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                 ++s.observe_calls;
                                 return detail::observe_keys(index,op,observed,true,&s.tree_access_ns);
                             };
-                            if(!observe(before)){outcome=TxnResult::Conflict;break;}
-                            // Candidate values are never consumed. The second
-                            // scan reads only after the complete protection set.
-                            // Kimura's single-cursor path omits this candidate
-                            // scan and keeps the revalidation below.
-                            if(!cfg.kimura_single_cursor) {
-                                auto& rows=scans[worker];
-                                const auto begin=Clock::now();
-                                index.scan_range_into(range,rows);
-                                s.tree_access_ns+=ns(Clock::now()-begin);++s.scan_calls;
-                                s.rows_scanned+=rows.size();
+                            const bool named_protocol=cfg.protocol==PolicyProtocol::LometKrl ||
+                                cfg.protocol==PolicyProtocol::PriorKey ||
+                                cfg.protocol==PolicyProtocol::GraefeModes;
+                            const bool enumerate_keys=cfg.protocol==PolicyProtocol::LometKrl ||
+                                (cfg.protocol==PolicyProtocol::GraefeModes && cfg.named_fast_locks);
+                            bool observed=false;
+                            if(named_protocol) {
+                                ++s.observe_calls;
+                                observed=detail::observe_keys(index,op,before,
+                                    enumerate_keys,&s.tree_access_ns);
+                            } else {
+                                observed=observe(before);
                             }
-                            detail::key_plan(op,before,cfg.protocol,key_plans[worker]);
+                            if(!observed){outcome=TxnResult::Conflict;break;}
+                            detail::key_plan(op,before,cfg.protocol,key_plans[worker],
+                                cfg.protocol==PolicyProtocol::GraefeModes && !cfg.named_fast_locks);
                             if(!acquire_key_plan())break;
-                            if(!observe(after) ||
-                               !detail::same_observation(before,after,true)){outcome=TxnResult::Conflict;break;}
-                            auto& verified=rechecks[worker];
-                            const auto verify_begin=Clock::now();
-                            index.scan_range_into(range,verified);
-                            s.tree_access_ns+=ns(Clock::now()-verify_begin);++s.scan_calls;
-                            if(cfg.kimura_single_cursor)s.rows_scanned+=verified.size();
-                            s.rows_rechecked+=verified.size();
-                            for(const auto& row:verified)account_value(row.key,static_cast<const std::uint64_t*>(row.value));
-                            account_inserted(range,verified);
+                            if(named_protocol) {
+                                ++s.observe_calls;
+                                if(!detail::observe_key_boundaries(index,op,after) ||
+                                   !detail::same_boundary_observation(before,after)) {
+                                    outcome=TxnResult::Conflict;break;
+                                }
+                                auto& rows=scans[worker];
+                                const auto scan_begin=Clock::now();
+                                index.scan_range_into(range,rows);
+                                s.tree_access_ns+=ns(Clock::now()-scan_begin);++s.scan_calls;
+                                s.rows_scanned+=rows.size();
+                                const bool compare_keys=cfg.protocol==PolicyProtocol::LometKrl ||
+                                    (cfg.protocol==PolicyProtocol::GraefeModes && cfg.named_fast_locks);
+                                if(compare_keys) {
+                                    auto expected=before.keys.begin();
+                                    bool have_previous=false;
+                                    idx_key_t previous=0;
+                                    for(const auto& row:rows) {
+                                        if(have_previous && row.key==previous)continue;
+                                        if(expected==before.keys.end() || *expected!=row.key) {
+                                            outcome=TxnResult::Conflict;break;
+                                        }
+                                        previous=row.key;
+                                        have_previous=true;
+                                        ++expected;
+                                    }
+                                    if(outcome!=TxnResult::Ok || expected!=before.keys.end()) {
+                                        outcome=TxnResult::Conflict;break;
+                                    }
+                                }
+                                for(const auto& row:rows)
+                                    account_value(row.key,static_cast<const std::uint64_t*>(row.value));
+                                account_inserted(range,rows);
+                            } else {
+                                if(!observe(after) ||
+                                   !detail::same_observation(before,after,true)) {
+                                    outcome=TxnResult::Conflict;break;
+                                }
+                                auto& verified=rechecks[worker];
+                                const auto verify_begin=Clock::now();
+                                index.scan_range_into(range,verified);
+                                s.tree_access_ns+=ns(Clock::now()-verify_begin);++s.scan_calls;
+                                if(cfg.kimura_single_cursor)s.rows_scanned+=verified.size();
+                                s.rows_rechecked+=verified.size();
+                                for(const auto& row:verified)
+                                    account_value(row.key,static_cast<const std::uint64_t*>(row.value));
+                                account_inserted(range,verified);
+                            }
                         } else if(cfg.protocol==PolicyProtocol::Griffin) {
                             auto& rows=scans[worker];
                             try {index.scan_range_into(range,rows);}
@@ -453,7 +494,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                !detail::same_observation(before,after,false)){outcome=TxnResult::Conflict;break;}
                         }
                         if(cfg.protocol==PolicyProtocol::Precision) {
-                            if(!detail::precision_point(op,acquire))break;
+                            if(!detail::precision_point_fused(op,acquire))break;
                         } else if(cfg.protocol==PolicyProtocol::Griffin) {
                             // Griffin is phantom avoidance, not value isolation.
                             // The paper explicitly measured only single-operation

@@ -574,3 +574,19 @@ target_link_libraries(rrl_composite_range_test PRIVATE rrl_lock rrl_index_latch)
 target_compile_options(rrl_composite_range_test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME rrl_composite_range_test COMMAND rrl_composite_range_test)
 set_tests_properties(rrl_composite_range_test PROPERTIES TIMEOUT 60)
+
+# Optional upstream (GPL-3.0), separate from the historical ROLEX adapter.
+set(RRL_ROLEX_UPSTREAM "" CACHE PATH "Patched iotlpf/ROLEX source tree")
+if(RRL_ROLEX_UPSTREAM)
+  add_library(rrl_rolex_upstream STATIC src/storage/index/rolex_upstream.cpp
+      src/storage/index/rolex_one_sided.cpp
+      ${RRL_ROLEX_UPSTREAM}/deps/r2/src/logging.cc)
+  target_include_directories(rrl_rolex_upstream PRIVATE include
+      ${RRL_ROLEX_UPSTREAM} ${RRL_ROLEX_UPSTREAM}/deps ${RRL_ROLEX_UPSTREAM}/local/usr/include)
+  target_compile_definitions(rrl_rolex_upstream PRIVATE ROLEX_ALLOW_THP)
+  target_compile_definitions(rrl_system_standalone PRIVATE RRL_ROLEX_UPSTREAM)
+  target_link_libraries(rrl_system_standalone PUBLIC rrl_rolex_upstream)
+  target_link_libraries(rrl_rolex_upstream PUBLIC rrl_index_rolex_rdma)
+  target_compile_definitions(rrl_system_disaggregated PRIVATE RRL_ROLEX_UPSTREAM)
+  target_link_libraries(rrl_system_disaggregated PUBLIC rrl_rolex_upstream)
+endif()

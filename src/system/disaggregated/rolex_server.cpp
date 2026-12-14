@@ -4,13 +4,14 @@
 #include "common/config_parse.h"
 #include "rdma/rdma_transport.h"
 #include <algorithm>
+#include "storage/index/rolex_one_sided.h"
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <thread>
 
 namespace rrl::system::disaggregated {
-int run_rolex_server(const std::string& config_path, std::uint16_t port_override) {
+int run_rolex_server(const std::string& config_path, std::uint16_t port_override, bool one_sided) {
     std::uint16_t port = 19879;
     rrl::WorkloadConfig workload;
     rrl::RdmaTreeConfig tree;
@@ -19,10 +20,10 @@ int run_rolex_server(const std::string& config_path, std::uint16_t port_override
     auto seed = rrl::make_shared_seed(rrl::WorkloadTrace::generate(workload));
     rolex::remote::RemoteRolexConfig config;
     config.leaf_capacity = std::max<std::size_t>(4096, (seed.size() + 63) / 64 * 2 + 1024);
-    rolex::remote::RemoteRolexMemory memory(config, seed);
+    auto serve=[&](auto& memory) -> int {
     rrl::RdmaListener listener(port);
     if (!listener.valid()) throw std::runtime_error("ROLEX listener failed");
-    std::cout << "remote ROLEX server listening port=" << port
+    std::cout << (one_sided?"rolex-one-sided ":"rolex-rdma ") << "remote ROLEX server listening port=" << port
               << ",seed_records=" << seed.size() << ",leaf_capacity=" << config.leaf_capacity
               << ",bytes=" << memory.bytes() << ",seed_fingerprint="
               << rolex::remote::seed_fingerprint(seed) << std::endl;
@@ -36,5 +37,18 @@ int run_rolex_server(const std::string& config_path, std::uint16_t port_override
             connection->wait_for_disconnect();
         }).detach();
     }
+    };
+    if(one_sided){
+#ifdef RRL_ROLEX_UPSTREAM
+        if(!rrl::official_ycsb_e(workload.kind)) throw std::invalid_argument("requires ycsb-e");
+        config.leaf_capacity=std::max<size_t>(8192, (seed.size()+31)/32*4);
+        rolex::onesided::RemoteRolexMemory memory(config,seed);
+        return serve(memory);
+#else
+        throw std::invalid_argument("requires RRL_ROLEX_UPSTREAM");
+#endif
+    }
+    rolex::remote::RemoteRolexMemory memory(config,seed);
+    return serve(memory);
 }
 }

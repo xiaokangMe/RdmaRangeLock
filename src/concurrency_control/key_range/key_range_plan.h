@@ -22,6 +22,22 @@ inline bool same_observation(const KeyObservation& a,const KeyObservation& b,boo
     return same_neighbors(a.lower,b.lower) && (!scan ||
         (same_neighbors(a.upper,b.upper) && a.keys==b.keys));
 }
+inline bool same_boundary_observation(const KeyObservation& a,const KeyObservation& b) {
+    return same_neighbors(a.lower,b.lower) && same_neighbors(a.upper,b.upper);
+}
+inline bool observe_key_boundaries(BTreeIndex& tree,const Operation& op,KeyObservation& out) {
+    if(op.kind==OperationKind::RangeRead && op.key>=op.end_key) {
+        if(op.key>op.end_key)throw std::invalid_argument("reversed key range");
+        out={};return true;
+    }
+    if(!tree.key_neighbors(op.key,out.lower))
+        throw std::runtime_error("index has no key-neighbor metadata capability");
+    if(op.kind==OperationKind::RangeRead &&
+       !tree.key_neighbors(op.end_key,out.upper))
+        throw std::runtime_error("index has no key-neighbor metadata capability");
+    out.keys.clear();
+    return true;
+}
 // Compact next/prior scan locks are a continuous union determined only by
 // the boundary neighbors. Interior keys cannot change that union. Gap planning
 // still enumerates physical records and therefore uses the default full path.
@@ -81,7 +97,7 @@ inline KeyRangeEnt graefe_unit(idx_key_t key,bool has_next,idx_key_t next) {
 }
 
 inline void key_plan_ranges(const Operation& op,const KeyObservation& s,PolicyProtocol protocol,
-                            std::vector<KeyRequest>& plan) {
+                            std::vector<KeyRequest>& plan,bool continuous_graefe_scan=false) {
     plan.clear();const bool scan=op.kind==OperationKind::RangeRead;
     if(scan && op.key>=op.end_key)return;
     const bool read=op.kind==OperationKind::Read || scan;
@@ -197,6 +213,28 @@ inline void key_plan_ranges(const Operation& op,const KeyObservation& s,PolicyPr
             }
             return;
         }
+        if(continuous_graefe_scan) {
+            const auto& u=s.upper;
+            const bool has_first=n.present ||
+                (n.has_successor && n.successor<op.end_key);
+            if(!has_first) {
+                add(LockMode::GraefeNS,graefe_gap(n.has_predecessor,n.predecessor,
+                    n.has_successor,n.successor),LockKind::GraefeKeyRange);
+                return;
+            }
+            if(!n.present)
+                add(LockMode::GraefeNS,graefe_gap(n.has_predecessor,n.predecessor,
+                    true,n.successor),LockKind::GraefeKeyRange);
+            KeyRangeEnt span;
+            span.has_start=true;
+            span.StartKey=n.present?op.key:n.successor;
+            span.start_bound=Bound::Closed;
+            span.has_end=u.present || u.has_successor;
+            span.EndKey=u.present?op.end_key:u.successor;
+            span.end_bound=Bound::Open;
+            add(LockMode::GraefeS,span,LockKind::GraefeKeyRange);
+            return;
+        }
         if(s.keys.empty()) {
             add(LockMode::GraefeNS,graefe_gap(n.has_predecessor,n.predecessor,
                 n.has_successor,n.successor),LockKind::GraefeKeyRange);
@@ -240,6 +278,17 @@ inline void key_plan_ranges(const Operation& op,const KeyObservation& s,PolicyPr
     const auto& u=s.upper;
     const bool has_right=u.present || u.has_successor;
     const auto right=u.present?op.end_key:u.successor;
+    if(protocol==PolicyProtocol::PriorKey && scan) {
+        KeyRangeEnt span;
+        span.has_start=n.present || n.has_predecessor;
+        span.StartKey=n.present?op.key:n.predecessor;
+        span.start_bound=Bound::Closed;
+        span.has_end=has_right;
+        span.EndKey=right;
+        span.end_bound=Bound::Open;
+        add(LockMode::S,span,LockKind::PriorKey);
+        return;
+    }
     if(protocol==PolicyProtocol::PriorKey && n.present){has_left=true;left=op.key;}
     for(auto key:s.keys) {
         if(protocol==PolicyProtocol::PriorKey && key==op.key)continue;
@@ -264,8 +313,8 @@ inline void key_plan_ranges(const Operation& op,const KeyObservation& s,PolicyPr
 // Fill the canonical boundary key used for local shard selection. Predicate,
 // exact-range and hierarchy requests keep their empty name and old sharding.
 inline void key_plan(const Operation& op,const KeyObservation& s,PolicyProtocol protocol,
-                     std::vector<KeyRequest>& plan) {
-    key_plan_ranges(op,s,protocol,plan);
+                     std::vector<KeyRequest>& plan,bool continuous_graefe_scan=false) {
+    key_plan_ranges(op,s,protocol,plan,continuous_graefe_scan);
     if(protocol!=PolicyProtocol::LometKrl && protocol!=PolicyProtocol::GraefeModes &&
        protocol!=PolicyProtocol::PriorKey) return;
     for(auto& request:plan) {

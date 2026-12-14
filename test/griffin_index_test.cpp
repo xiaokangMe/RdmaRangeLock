@@ -38,14 +38,16 @@ int main(){try {
     CHECK(tree.apply_batch({{15,&c,false}})==RCOK);
     CHECK(gate.reached.get_future().wait_for(std::chrono::seconds(5))==std::future_status::ready);
     void* value=nullptr;CHECK(tree.lookup(15,value) && value==&c);
-    bool blocked=false;
-    try {tree.scan_range(KeyRangeEnt::half_open(10,20));}catch(const IndexSyncPending&){blocked=true;}
-    CHECK(blocked);
+    auto pending_scan=std::async(std::launch::async,[&]{return tree.scan_range(KeyRangeEnt::half_open(10,20));});
+    CHECK(pending_scan.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout);
     CHECK(tree.scan_range(KeyRangeEnt::half_open(20,30)).empty());
-    CHECK(tree.scan_range(KeyRangeEnt::to_right(15)).size()==1); // open high boundary
     // Same key crosses committed batches; FIFO must not resurrect old keys.
     CHECK(tree.apply_batch({{15,nullptr,true},{15,&b,false},{99,nullptr,true}})==RCOK);
-    gate.release.set_value();tree.wait_synced();
+    gate.release.set_value();
+    const auto synchronized_scan=pending_scan.get();
+    CHECK(synchronized_scan.size()==1 && synchronized_scan.front().key==15);
+    CHECK(tree.scan_range(KeyRangeEnt::to_right(15)).size()==1); // open high boundary
+    tree.wait_synced();
     CHECK(tree.validate());auto rows=tree.scan_range(KeyRangeEnt::unbounded());
     CHECK(rows.size()==2 && rows[1].key==15 && rows[1].value==&b);
     CHECK(!tree.lookup(99,value));
@@ -98,10 +100,13 @@ int main(){try {
     CHECK(grouped.insert(14,&b)==RCOK);
     auto grouped_stats=grouped.diagnostics();
     CHECK(grouped_stats.queue_batches==5 && grouped_stats.pending_keys==3);
-    blocked=false;
-    try{grouped.scan_range(KeyRangeEnt::point(11));}catch(const IndexSyncPending&){blocked=true;}
-    CHECK(blocked && grouped.scan_range(KeyRangeEnt::point(12)).empty());
-    group_gate.release.set_value();grouped.wait_synced();CHECK(grouped.validate());
+    auto grouped_scan=std::async(std::launch::async,[&]{return grouped.scan_range(KeyRangeEnt::point(11));});
+    CHECK(grouped_scan.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout);
+    CHECK(grouped.scan_range(KeyRangeEnt::point(12)).empty());
+    group_gate.release.set_value();
+    const auto grouped_rows=grouped_scan.get();
+    CHECK(grouped_rows.size()==1 && grouped_rows.front().key==11);
+    grouped.wait_synced();CHECK(grouped.validate());
     CHECK(grouped.lookup(11,value) && value==&c && !grouped.lookup(12,value));
     grouped_stats=grouped.diagnostics();
     CHECK(grouped_stats.committed_batches==6 && grouped_stats.membership_batches==5);
@@ -147,7 +152,7 @@ int main(){try {
             if(parallel.insert(n,&values[n])!=RCOK)error=true;
             try {const auto r=parallel.scan_range(KeyRangeEnt::half_open(n,n+4));
                 for(std::size_t i=1;i<r.size();++i)if(r[i-1].key>=r[i].key)error=true;
-            }catch(const IndexSyncPending&){}catch(...){error=true;}
+            }catch(...){error=true;}
         }
     });
     for(auto& worker:workers)worker.join();

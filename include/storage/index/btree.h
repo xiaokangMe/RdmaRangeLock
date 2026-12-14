@@ -36,11 +36,14 @@ struct IndexKeyNeighbors {
     idx_key_t predecessor{0}, successor{0};
     bool has_predecessor{false}, has_successor{false}, present{false};
 };
+using IndexInsertGuard = std::function<bool(const IndexKeyNeighbors&)>;
 
 struct KeyValue {
     idx_key_t key{0};
     void* value{nullptr};
 };
+enum class IndexVisitDecision : std::uint8_t { Continue, Stop, Retry };
+using IndexRangeVisitor = std::function<IndexVisitDecision(const KeyValue*, bool in_range)>;
 
 // Values are copied by a remote backend; pointers never cross address spaces.
 struct IndexMutation {
@@ -100,7 +103,16 @@ public:
     // Deneva's dynamic Insert appends a physical entry even for an existing key.
     // Unsupported backends fail explicitly rather than silently performing upsert.
     virtual RC insert_duplicate(idx_key_t, void*) { return ERROR; }
+    // Executes the guard under the destination leaf latch immediately before
+    // appending the duplicate. The guard must not block.
+    virtual RC insert_duplicate_guarded(idx_key_t, void*, const IndexInsertGuard&) {
+        return ERROR;
+    }
     virtual RC erase(idx_key_t key) = 0;
+    virtual RC erase_value(idx_key_t key, void* value) {
+        void* found = nullptr;
+        return lookup(key, found) && found == value ? erase(key) : Abort;
+    }
     virtual bool lookup(idx_key_t key, void*& value) const = 0;
     virtual std::vector<KeyValue> scan_range(const KeyRangeEnt& range) const = 0;
     virtual std::size_t size() const = 0;
@@ -120,6 +132,12 @@ public:
     virtual void scan_range_into(const KeyRangeEnt& range, std::vector<KeyValue>& out) const {
         out = scan_range(range);
     }
+    // Calls the visitor while the relevant leaf page is shared-latched.
+    // The visitor must not block. Retry releases all latches and returns false.
+    // A null entry marks EOF, while in_range=false marks the first key beyond
+    // the requested interval.
+    virtual bool visit_range_latched(const KeyRangeEnt&,
+                                     const IndexRangeVisitor&) const { return false; }
     virtual RC apply_batch(const std::vector<IndexMutation>& changes) {
         for (const auto& change : changes) {
             const auto rc = change.remove ? erase(change.key) : change.append_duplicate ?
@@ -176,10 +194,14 @@ public:
     RC init(std::size_t order) override;
     RC insert(idx_key_t key, void* value) override;
     RC insert_duplicate(idx_key_t key, void* value) override;
+    RC insert_duplicate_guarded(idx_key_t key, void* value,
+                                const IndexInsertGuard& guard) override;
     RC erase(idx_key_t key) override;
+    RC erase_value(idx_key_t key, void* value) override;
     bool lookup(idx_key_t key, void*& value) const override;
     std::vector<KeyValue> scan_range(const KeyRangeEnt& range) const override;
     void scan_range_into(const KeyRangeEnt&, std::vector<KeyValue>&) const override;
+    bool visit_range_latched(const KeyRangeEnt&, const IndexRangeVisitor&) const override;
     std::size_t size() const override;
     bool key_neighbors(idx_key_t, IndexKeyNeighbors&) const override;
     bool key_range_into(const KeyRangeEnt&, std::vector<idx_key_t>&) const override;
@@ -192,11 +214,20 @@ public:
 private:
     using Page = BTreePage;
     std::unique_ptr<Page> make_page(bool leaf) const;
-    RC insert_new(idx_key_t key, void* value, bool duplicate = false);
-    RC insert_descent(idx_key_t key, void* value, bool duplicate = false);
-    RC insert_pessimistic(idx_key_t key, void* value, bool duplicate = false);
-    RC insert_forcing_root_split(idx_key_t key, void* value, bool duplicate = false);
-    std::unique_ptr<Page> insert_recursive(Page& page, idx_key_t key, void* value, idx_key_t& separator, bool duplicate = false);
+    RC insert_new(idx_key_t key, void* value, bool duplicate = false,
+                  const IndexInsertGuard* guard = nullptr);
+    RC insert_descent(idx_key_t key, void* value, bool duplicate = false,
+                      const IndexInsertGuard* guard = nullptr);
+    RC insert_pessimistic(idx_key_t key, void* value, bool duplicate = false,
+                          const IndexInsertGuard* guard = nullptr);
+    RC insert_forcing_root_split(idx_key_t key, void* value, bool duplicate = false,
+                                 const IndexInsertGuard* guard = nullptr);
+    std::unique_ptr<Page> insert_recursive(Page& page, idx_key_t key, void* value,
+                                           idx_key_t& separator, bool duplicate = false,
+                                           const IndexInsertGuard* guard = nullptr,
+                                           bool* guard_failed = nullptr);
+    bool insertion_neighbors(Page& page, idx_key_t key,
+                             IndexKeyNeighbors& neighbors) const;
     void split_leaf(Page& page, std::unique_ptr<Page>& right, idx_key_t& separator);
     void split_internal(Page& page, std::unique_ptr<Page>& right, idx_key_t& separator);
     static bool range_ended(const KeyRangeEnt& range, idx_key_t key);

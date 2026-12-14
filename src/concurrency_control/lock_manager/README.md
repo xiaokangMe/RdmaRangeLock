@@ -80,6 +80,6 @@ RDMA 的 `rdma-record-2pl` 与 `rdma-gap-lock` 复用统一策略驱动及共享
 
 ## Precision Locks / Griffin PL
 
-Jordan 1981 §4.1–4.3 对应 PrecisionPredicate/PrecisionUpdate：Lp 只允许 S，Lu 只允许 X 单个闭点；冲突仅为 Lp × Lu 的 contains 判定。写前隐含点读在 src/concurrency_control/precision/precision_plan.h，不得因 Lu/Lu 不冲突而删掉该步骤。
+Jordan 1981 §4.1–4.3 对应 PrecisionPredicate/PrecisionUpdate：Lp 只允许 S，Lu 只允许 X 单个闭点；冲突仅为 Lp × Lu 的 contains 判定。共享事务执行器可用 PrecisionWrite 表示同一点上的隐含 Lp 与 Lu，冲突矩阵等价，避免写操作两次调用锁服务。显式 precision_point 仍保留两个独立请求形式。
 
 Griffin 的 GriffinPredicate/GriffinUpdate 只负责 scan 与 insert/delete/upsert 成员冲突；Record S/X 另保记录值，value-only Update 不取 Lu。两种协议均接入现有本地分片锁表、远端区间锁槽与三等待策略，不改公共接口签名。纯锁比较固定索引后端；混合索引另列。详见 [论文复现与边界](../../docs/notes/precision-griffin-reproduction-2026-11-08.md)。

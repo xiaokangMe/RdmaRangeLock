@@ -21,6 +21,7 @@ LOCAL_PROTOCOLS = (
     "lomet-krl",
     "graefe-modes",
     "precision-lock",
+    "griffin",
 )
 ADAPTER_PROTOCOLS = (
     "aries-kvl",
@@ -210,6 +211,7 @@ def main() -> int:
     config_file = known.config if known.config.is_absolute() else root / known.config
     defaults = load_matrix_config(config_file)
     named_fast_locks = bool(defaults.get("named_fast_locks", True))
+    index_name = str(defaults.get("index", "v2"))
     def resolve_path(value):
         if value is None:
             return None
@@ -304,6 +306,7 @@ def main() -> int:
     output.parent.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
     resolved = {
+        "index": index_name,
         "keys": args.keys,
         "transactions": args.txns,
         "operations": args.ops,
@@ -324,6 +327,7 @@ def main() -> int:
         "scan_proportions": args.scan_proportions,
         "key_lock_table": args.key_lock_table,
         "named_fast_locks": named_fast_locks,
+        "stream_key_slots": bool(defaults.get("stream_key_slots", True)),
         "precision_lock_table": args.precision_lock_table,
         "ranges": args.ranges,
         "buckets": args.buckets,
@@ -372,7 +376,7 @@ def main() -> int:
             print(f"{number}/{len(plan)} skipped-existing", flush=True)
             continue
         command = [
-            str(binary), "--index", "v2", "--cc", case["cc"], "--workload", case["workload"],
+            str(binary), "--index", index_name, "--cc", case["cc"], "--workload", case["workload"],
             "--keys", str(args.keys), "--txns", str(args.txns), "--ops", str(args.ops),
             "--ycsb-unique-keys", str(args.ycsb_unique_keys), "--range", str(case["range"]),
             "--threads", str(threads), "--seed", str(args.seed), "--zipf", str(case["zipf"]),
@@ -390,6 +394,8 @@ def main() -> int:
             command += ["--key-lock-table", args.key_lock_table]
         if named_fast_locks and case["cc"] in ("lomet-krl", "graefe-modes"):
             command += ["--named-fast-locks", "1"]
+            if not defaults.get("stream_key_slots", True):
+                command += ["--stream-key-slots", "0"]
         if case["cc"] == "precision-lock":
             command += ["--precision-lock-table", args.precision_lock_table]
         if case["insert_placement"] != "hashed-sequence":

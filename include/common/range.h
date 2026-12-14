@@ -97,10 +97,14 @@ private:
 
 // Jordan1981 section 4.1: Lu contains actual tuples, never write ranges.
 inline bool valid_precision_request(LockMode mode, LockKind kind, const KeyRangeEnt& range) {
-    if(kind==LockKind::PrecisionPredicate || kind==LockKind::GriffinPredicate)return mode==LockMode::S;
-    if(kind==LockKind::PrecisionUpdate || kind==LockKind::GriffinUpdate)
-        return mode==LockMode::X && range.has_start && range.has_end &&
-            range.StartKey==range.EndKey && range.start_bound==Bound::Closed && range.end_bound==Bound::Closed;
+    const bool point=range.has_start && range.has_end &&
+        range.StartKey==range.EndKey && range.start_bound==Bound::Closed &&
+        range.end_bound==Bound::Closed;
+    if(kind==LockKind::PrecisionPredicate || kind==LockKind::GriffinPredicate)
+        return mode==LockMode::S;
+    if(kind==LockKind::PrecisionUpdate || kind==LockKind::GriffinUpdate ||
+       kind==LockKind::PrecisionWrite)
+        return mode==LockMode::X && point;
     return true;
 }
 
@@ -134,17 +138,22 @@ struct RangeLock {
         // interval overlap test here keeps the shard scan cheap.
         if(mode==LockMode::S && other.mode==LockMode::S)return false;
         const auto predicate=[](LockKind k) {
-            return k==LockKind::PrecisionPredicate || k==LockKind::GriffinPredicate;
+            return k==LockKind::PrecisionPredicate || k==LockKind::GriffinPredicate ||
+                k==LockKind::PrecisionWrite;
         };
         const auto update=[](LockKind k) {
-            return k==LockKind::PrecisionUpdate || k==LockKind::GriffinUpdate;
+            return k==LockKind::PrecisionUpdate || k==LockKind::GriffinUpdate ||
+                k==LockKind::PrecisionWrite;
         };
-        if((predicate(kind) || update(kind)) && (predicate(other.kind) || update(other.kind))) {
-            // Lp x Lu only. Neither Lp/Lp satisfiability nor Lu/Lu checking.
-            if(predicate(kind)==predicate(other.kind))return false;
-            const auto& p=predicate(kind)?range:other.range;
-            const auto& tuple=update(kind)?range:other.range;
-            return p.contains(tuple.StartKey);
+        if((predicate(kind) || update(kind)) &&
+           (predicate(other.kind) || update(other.kind))) {
+            // PrecisionWrite atomically represents its implicit Lp plus Lu.
+            // Explicit Lu/Lu pairs retain the paper's compatibility.
+            if(predicate(kind) && update(other.kind) &&
+               range.contains(other.range.StartKey))return true;
+            if(predicate(other.kind) && update(kind) &&
+               other.range.contains(range.StartKey))return true;
+            return false;
         }
         const auto griffin=[](LockKind k) {
             return k==LockKind::GriffinPredicate || k==LockKind::GriffinUpdate;

@@ -69,7 +69,7 @@ PolicyProtocol parse_protocol(const std::string& value) {
     if (value == "hierarchical") return PolicyProtocol::Hierarchy;
     if (value == "exact-range") return PolicyProtocol::ExactRange;
     if (value == "precision-lock") return PolicyProtocol::Precision;
-    if (value == "griffin-pl") return PolicyProtocol::Griffin;
+    if (value == "griffin" || value == "griffin-pl") return PolicyProtocol::Griffin;
     throw std::invalid_argument("unsupported RPC protocol: " + value);
 }
 WorkloadConfig make_workload_config(const std::map<std::string, std::string>& opts) {

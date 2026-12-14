@@ -1,10 +1,14 @@
 #include "system/standalone/index_set.h"
 
 #include "txn/shared_dataset.h"
+#include "storage/index/rolex_one_sided.h"
 
 #include <algorithm>
 #include <stdexcept>
 
+namespace rrl {
+std::unique_ptr<BTreeIndex> make_native_rolex(const TreeSeed&, size_t);
+}
 namespace rrl::system::standalone {
 
 StandaloneIndexSet::StandaloneIndexSet(
@@ -24,6 +28,13 @@ StandaloneIndexSet::StandaloneIndexSet(
     } else if (name == "griffin") {
         if (griffin_.init(order) != RCOK) throw std::invalid_argument("griffin init failed");
         index_ = &griffin_;
+    } else if (name == "rolex-upstream") {
+#ifdef RRL_ROLEX_UPSTREAM
+        native_rolex_ = make_native_rolex(make_shared_seed(trace),integration.rolex_arena_leaves);
+        index_ = native_rolex_.get();
+#else
+        throw std::invalid_argument("configure RRL_ROLEX_UPSTREAM to use rolex-upstream");
+#endif
     } else if (name == "rolex") {
 #ifdef RRL_ENABLE_ROLEX
         if (rolex_index_.init(order) != RCOK) throw std::invalid_argument("rolex init failed");
@@ -34,6 +45,17 @@ StandaloneIndexSet::StandaloneIndexSet(
     } else if (name == "blink") {
         if (blink_.init(order) != RCOK) throw std::invalid_argument("blink init failed");
         index_ = &blink_;
+    } else if (name == "rolex-one-sided") {
+#ifdef RRL_ROLEX_UPSTREAM
+        auto remote=std::make_unique<rolex::onesided::RolexRdmaIndex>();
+        auto contexts=std::min(workload.threads*policy.coroutines,workload.transaction_count);
+        remote->connect(rdma_host,data_port,contexts,
+                        rolex::remote::seed_fingerprint(make_shared_seed(trace)),tree_timeout_ms);
+        native_rolex_=std::move(remote);
+        index_=native_rolex_.get();
+#else
+        throw std::invalid_argument("configure RRL_ROLEX_UPSTREAM for rolex-one-sided");
+#endif
     } else if (name == "rolex-rdma") {
         const auto seed = make_shared_seed(trace);
         if (!data_port) throw std::invalid_argument("index rolex-rdma requires data_port");
@@ -62,8 +84,17 @@ StandaloneIndexSet::StandaloneIndexSet(
 
 bool StandaloneIndexSet::validate(const std::string& name) const {
     if (name == "rdma") return remote_index_.healthy() && remote_index_.validate();
+#ifdef RRL_ROLEX_UPSTREAM
+    if (name == "rolex-one-sided")
+        return index_->healthy() && static_cast<rolex::onesided::RolexRdmaIndex*>(index_)->validate();
+#endif
     if (name == "rolex-rdma")
         return remote_rolex_index_.healthy() && remote_rolex_index_.validate();
+    if (name == "rolex-upstream") {
+        auto rows = index_->scan_range(KeyRangeEnt::unbounded());
+        return rows.size()==index_->size() &&
+            std::adjacent_find(rows.begin(),rows.end(),[](auto a,auto b){return a.key>=b.key;})==rows.end();
+    }
     if (name == "v1") return v1_.validate();
     if (name == "blink") return blink_.validate();
     if (name == "griffin") return griffin_.validate();
@@ -74,14 +105,23 @@ bool StandaloneIndexSet::validate(const std::string& name) const {
 }
 
 std::uint64_t StandaloneIndexSet::data_rdma_operations(const std::string& name) const {
+#ifdef RRL_ROLEX_UPSTREAM
+    if (name=="rolex-one-sided") return static_cast<rolex::onesided::RolexRdmaIndex*>(index_)->rdma_operations();
+#endif
     return name == "rolex-rdma" ? remote_rolex_index_.rdma_operations()
                                 : remote_index_.rdma_operations();
 }
 std::uint64_t StandaloneIndexSet::data_read_bytes(const std::string& name) const {
+#ifdef RRL_ROLEX_UPSTREAM
+    if (name=="rolex-one-sided") return static_cast<rolex::onesided::RolexRdmaIndex*>(index_)->read_bytes();
+#endif
     return name == "rolex-rdma" ? remote_rolex_index_.read_bytes()
                                 : remote_index_.read_bytes();
 }
 std::uint64_t StandaloneIndexSet::data_write_bytes(const std::string& name) const {
+#ifdef RRL_ROLEX_UPSTREAM
+    if (name=="rolex-one-sided") return static_cast<rolex::onesided::RolexRdmaIndex*>(index_)->write_bytes();
+#endif
     return name == "rolex-rdma" ? remote_rolex_index_.write_bytes()
                                 : remote_index_.write_bytes();
 }

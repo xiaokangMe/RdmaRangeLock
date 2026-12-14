@@ -40,6 +40,6 @@
 
 ## Griffin 本地混合索引
 
-griffin.cpp / include/concurrency_control/griffin/griffin.h 依据 arXiv:2407.13294 §III、算法1/2、§IV，实现分片 hash 点访问、现有 BTreeLatch 仅存 key、单 sync manager FIFO 复制。已提交尚未复制的 key 用 pending 元数据保护；覆盖它们的扫描抛 IndexSyncPending，禁止 stale scan。索引不保存 txn ID 或事务锁；事务 Lp/Lu 在 lock/txn 层。
+griffin.cpp / include/concurrency_control/griffin/griffin.h 依据 arXiv:2407.13294 §III、算法1/2、§IV，实现分片 hash 点访问、现有 BTreeLatch 仅存 key、单 sync manager FIFO 复制。已提交尚未复制的 key 由 pending 元数据保留成员变更保护；覆盖它们的扫描等待异步复制完成后再读树，避免返回过期结果。哈希成员表使用原子开放寻址槽，有序键目录使用 CAS 排序链表，节点在索引生命周期内保留以避免回收竞争。索引不保存 txn ID 或事务锁；事务 Lp/Lu 在 lock/txn 层。
 
-本实现以统一私有写集延迟发布替代 abort 回滚，以结构 fence 和分片 latch 替代原文 lock-free 结构。不是 Griffin-PPL，不宣称原文扩展性。仅支持本地 index=griffin,cc=griffin-pl；远端入口目前仅 PL 锁机制。详见 [复现记录](../../docs/notes/precision-griffin-reproduction-2026-11-08.md)。
+规范原型入口为本地 `--index griffin --cc griffin`，旧 `--cc griffin-pl` 保留兼容。该实现依原始 Griffin 原型论文中的混合索引与异步同步机制，使用原子哈希和 CAS 有序键目录，不实现 Griffin-PPL 的并行/去中心化精确锁算法。统一私有写集延迟发布替代物理 abort 回滚，提交队列的 pending 记账仍使用短期结构 fence。原子数据结构路径与论文机制对齐，但内存回收和远端部署边界不同，性能仍需单独验证。远端入口目前只复用了 Griffin 成员锁机制，没有远端混合索引。详见 [复现记录](../../docs/notes/precision-griffin-reproduction-2026-11-08.md)。

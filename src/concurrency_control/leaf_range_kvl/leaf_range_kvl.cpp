@@ -1,3 +1,4 @@
+#include "storage/index/clustered_page.h"
 #include "concurrency_control/leaf_range_kvl/leaf_range_kvl.h"
 #include "common/scope_timer.h"
 
@@ -42,28 +43,16 @@ struct RidLock {
     std::atomic<bool> wounded{false};
 };
 
-struct Page {
-    struct RidValue {
-        rid_t rid;
-        std::uint64_t value;
-        RidLock* lock{nullptr};
-    };
-    struct Cluster {
-        idx_key_t key;
-        std::vector<RidValue> rids;
-    };
-
-    std::uint64_t id{0};
-    std::atomic<std::uint64_t> version{1};
+struct LockedRid {
+    rid_t rid;
+    std::uint64_t value;
+    RidLock* lock{nullptr};
+};
+struct LeafLockState {
     std::atomic<std::uint64_t> commit_version{0};
     std::atomic<std::uint64_t> intent_lock{0};
-    bool leaf{true}, sm{false}, retired{false};
-    std::vector<Entry> keys;       // internal high keys
-    std::vector<Cluster> clusters; // leaf key map
-    std::vector<Page*> children;
-    Page *parent{nullptr}, *prev{nullptr}, *next{nullptr};
-    mutable std::shared_mutex latch;
 };
+using Page = storage::ClusteredPage<Entry, LockedRid, LeafLockState>;
 
 struct Hold {
     Page* page{nullptr};
@@ -198,25 +187,7 @@ struct Index::Impl {
     // Split at a RID boundary, even when both halves share a key.
     // Move whole clusters except for the one containing the boundary.
     Entry split_leaf_records(Page* left, Page* right) {
-        auto& clusters = left->clusters;
-        auto remaining = leaf_size(left) / 2;
-        auto cut = clusters.begin();
-        while (remaining >= cut->rids.size()) {
-            remaining -= cut->rids.size();
-            ++cut;
-        }
-        right->clusters.reserve(clusters.end() - cut);
-        if (remaining) {
-            auto& tail = right->clusters.emplace_back(Page::Cluster{cut->key, {}});
-            auto first = cut->rids.begin() + remaining;
-            tail.rids.assign(first, cut->rids.end());
-            cut->rids.erase(first, cut->rids.end());
-            ++cut;
-        }
-        for (auto it = cut; it != clusters.end(); ++it)
-            right->clusters.push_back(std::move(*it));
-        clusters.erase(cut, clusters.end());
-        return leaf_at(right, 0, 0);
+        return left->split_records_into(*right, leaf_size(left));
     }
 
     Entry leaf_at(const Page* page, std::size_t key_slot, std::size_t rid_slot) const {
@@ -474,7 +445,7 @@ struct Index::Impl {
                 }
                 if (page->leaf) return current;
                 const auto slot = std::size_t(
-                    std::upper_bound(page->keys.begin(), page->keys.end(), probe, less) - page->keys.begin());
+                    page->child_slot(probe, less));
                 if (slot >= page->children.size()) {
                     current.release();
                     posc();
@@ -499,8 +470,9 @@ struct Index::Impl {
             Entry found;
             bool have = false;
             auto& clusters = first.page->clusters;
-            auto cluster = std::lower_bound(clusters.begin(), clusters.end(), probe.key,
-                [](const Page::Cluster& item, idx_key_t key) { return item.key < key; });
+            const auto cluster_index = first.page->cluster_slot(
+                probe.key, std::less<idx_key_t>{});
+            auto cluster = clusters.begin() + cluster_index;
             if (cluster != clusters.end() && cluster->key == probe.key) {
                 auto& rids = cluster->rids;
                 auto rid = strict
@@ -1091,8 +1063,8 @@ Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std
             continue;
         }
         Page* page = hold.page;
-        auto cluster = std::lower_bound(page->clusters.begin(), page->clusters.end(), start,
-            [](const Page::Cluster& item, idx_key_t key) { return item.key < key; });
+        const auto cluster_index = page->cluster_slot(start, std::less<idx_key_t>{});
+        auto cluster = page->clusters.begin() + cluster_index;
         std::size_t key_slot = std::size_t(cluster - page->clusters.begin());
         std::size_t rid_slot = 0;
         bool restart = false;

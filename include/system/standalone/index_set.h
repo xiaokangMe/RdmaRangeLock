@@ -37,6 +37,7 @@ public:
     void reset_index_diagnostics(const std::string& name);
 
 private:
+    std::unique_ptr<BTreeIndex> native_rolex_;
     BTreeSingle v1_;
     BTreeLatch v2_;
     BTreeBlink blink_;

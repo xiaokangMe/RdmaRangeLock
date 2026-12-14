@@ -1,0 +1,1 @@
+{"workload":"ycsb-e","keys":2097152,"range":100,"txns":10000,"operations":1,"data_port":19879}

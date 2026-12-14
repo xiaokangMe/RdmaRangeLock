@@ -5,7 +5,7 @@
 namespace rrl {
 class LocalNativePolicyState;
 class OfficialYcsbEStream;
-enum class PolicyProtocol { Record, Gap, NextKey, Hierarchy, Predicate, None, ExactRange, PriorKey, Precision, Griffin, LometKrl, GraefeModes, LeafRange };
+enum class PolicyProtocol { Record, Gap, NextKey, Hierarchy, Predicate, None, ExactRange, PriorKey, Precision, Griffin, LometKrl, GraefeModes, LeafRange, AriesKvl };
 struct PolicyRunConfig {
     // Local record-only backend; auto keeps generic for unsupported geometry.
     std::string retry_backoff{"adaptive"};

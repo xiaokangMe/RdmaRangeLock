@@ -390,9 +390,9 @@ def main() -> int:
         if case["cc"] != "none":
             command += ["--wait-policy", case["wait_policy"], "--max-attempts", str(args.max_attempts),
                         "--wait-timeout-ms", str(args.wait_timeout_ms), "--lock-budget", str(args.lock_budget)]
-        if case["cc"] in ("next-key", "gap-lock", "prior-key", "lomet-krl", "graefe-modes"):
+        if case["cc"] in ("next-key", "gap-lock", "prior-key", "aries-kvl", "lomet-krl", "graefe-modes"):
             command += ["--key-lock-table", args.key_lock_table]
-        if named_fast_locks and case["cc"] in ("lomet-krl", "graefe-modes"):
+        if named_fast_locks and case["cc"] in ("aries-kvl", "lomet-krl", "graefe-modes"):
             command += ["--named-fast-locks", "1"]
             if not defaults.get("stream_key_slots", True):
                 command += ["--stream-key-slots", "0"]

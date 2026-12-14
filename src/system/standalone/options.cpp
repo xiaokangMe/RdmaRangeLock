@@ -284,7 +284,7 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         policy.hierarchy_padded=policy.wait_policy!=WaitPolicy::WoundWait;
     if(policy.hierarchy_lock_table!="auto" && cc!="hierarchical")throw std::invalid_argument("hierarchy-lock-table requires local hierarchical protocol");
     if(policy.exact_lock_table!="auto" && cc!="exact-range")throw std::invalid_argument("exact-lock-table requires local exact-range");
-    if(policy.key_lock_table!="auto" && !key_range_protocol)
+    if(policy.key_lock_table!="auto" && !key_range_protocol && cc!="aries-kvl")
         throw std::invalid_argument("key-lock-table requires a local key-range protocol");
     if(hot_schedule && (cc!="record-2pl" || policy.use_coroutines || config.threads<2 || config.duration_seconds))
         throw std::invalid_argument("hot-schedule requires finite local record-2pl with at least two OS threads");

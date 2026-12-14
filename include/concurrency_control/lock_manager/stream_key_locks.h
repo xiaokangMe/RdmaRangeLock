@@ -31,11 +31,14 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
 
     RC publish(txnid_t id, LockMode mode, const KeyRangeEnt* ranges,
                std::size_t n, LockKind kind, std::vector<txnid_t>* conflicts) {
-        if (!id || !n || kind != kind_ || !valid_lock_mode_for_kind(mode, kind))
+        const bool kvl=kind_==LockKind::NextKey;
+        const bool rid=kvl && kind==LockKind::Record && mode==LockMode::X;
+        if (!id || !n || (kind != kind_ && !rid) || !valid_lock_mode_for_kind(mode, kind))
             return ERROR;
-        const bool scan = mode == LockMode::LometS_N ||
+        const bool scan = (kvl && mode==LockMode::S) || mode == LockMode::LometS_N ||
             mode == LockMode::GraefeNS || mode == LockMode::GraefeS;
-        if (!scan && mode != LockMode::GraefeNX && mode != LockMode::GraefeXN &&
+        if (kvl && !scan && !rid && mode!=LockMode::IX) return ERROR;
+        if (!kvl && !scan && mode != LockMode::GraefeNX && mode != LockMode::GraefeXN &&
             mode != LockMode::LometIIn_N && mode != LockMode::LometIIn_X)
             return ERROR;
         for (std::size_t i = 0; i < n; ++i)
@@ -70,7 +73,14 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
             for (std::size_t j = old_size; j < mine.held.size(); ++j) {
                 const auto& req = mine.held[j];
                 if (std::any_of(peer.held.begin(), peer.held.end(),
-                                [&](const RangeLock& r){ return req.conflicts(r); })) {
+                                [&](const RangeLock& r){ if(kvl) {
+                                    // Separate RID, finite key and EOF namespaces.
+                                    return req.kind==r.kind &&
+                                        req.range.has_start==r.range.has_start &&
+                                        (!r.range.has_start || req.range.StartKey==r.range.StartKey) &&
+                                        lock_modes_conflict(req.mode,r.mode);
+                                }
+                                return req.conflicts(r); })) {
                     blocked = true;
                     if (conflicts) conflicts->push_back(peer.owner);
                     break;
@@ -91,7 +101,7 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
 public:
     StreamKeyLocks(std::size_t contexts, LockKind kind, std::size_t reserve)
         : count_(contexts), kind_(kind), slots_(new Slot[contexts]) {
-        if (!contexts || (kind != LockKind::LometKeyRange && kind != LockKind::GraefeKeyRange))
+        if (!contexts || (kind != LockKind::NextKey && kind != LockKind::LometKeyRange && kind != LockKind::GraefeKeyRange))
             throw std::invalid_argument("invalid stream key lock geometry");
         for (std::size_t i = 0; i < count_; ++i)
             slots_[i].held.reserve(reserve);

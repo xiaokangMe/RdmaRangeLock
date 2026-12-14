@@ -111,6 +111,25 @@ inline void key_plan_ranges(const Operation& op,const KeyObservation& s,PolicyPr
         range.has_end=has_right;range.EndKey=right;range.end_bound=rb;return range;
     };
     const auto& n=s.lower;
+    if(protocol==PolicyProtocol::AriesKvl) {
+        // One streamed operation per transaction, hence no prior S to upgrade.
+        auto named=[&](LockMode mode,bool finite,idx_key_t key) {
+            auto name=finite ? KeyRangeEnt::point(key) : KeyRangeEnt::unbounded();
+            name.has_name=true;
+            name.name_key=finite ? key : 0;
+            add(mode,name,LockKind::NextKey);
+        };
+        if(scan) {
+            for(auto key:s.keys) named(LockMode::S,true,key);
+            const auto& end=s.upper;
+            named(LockMode::S,end.present || end.has_successor,
+                  end.present ? op.end_key : end.successor);
+        } else if(op.kind==OperationKind::Insert) {
+            if(!n.present) named(LockMode::IX,n.has_successor,n.successor);
+            named(LockMode::IX,true,op.key);
+        } else throw std::invalid_argument("KVL slots require scan or insert");
+        return;
+    }
     if(protocol==PolicyProtocol::LometKrl) {
         // Lomet VLDB 1993 Table 8: next-key KRL (k_{i-1}, k_i] named by k_i.
         // RangeMode and KeyMode are independent components of one lock.

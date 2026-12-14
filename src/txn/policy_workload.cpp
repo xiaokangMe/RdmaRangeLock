@@ -15,6 +15,8 @@
 #include "../concurrency_control/precision/precision_plan.h"
 #include "concurrency_control/griffin/griffin.h"
 #include <atomic>
+#include <deque>
+#include "concurrency_control/lock_manager/stream_key_locks.h"
 #include <algorithm>
 #include <thread>
 #include <unordered_map>
@@ -111,7 +113,15 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
     std::vector<std::vector<IndexMutation>> writes(count);
     std::vector<std::vector<KeyValue>> scans(count),rechecks(count);
     std::vector<std::vector<KeyRangeEnt>> record_requests(count);
-    const bool classic=cfg.protocol==PolicyProtocol::Gap || cfg.protocol==PolicyProtocol::NextKey ||
+    const bool kvl=cfg.protocol==PolicyProtocol::AriesKvl;
+    if(kvl && (!cfg.official_ycsb_e_stream || cfg.wait_policy!=WaitPolicy::NoWait ||
+       !dynamic_cast<StreamKeyLocks*>(&physical) || !dynamic_cast<BTreeLatch*>(&index)))
+        throw std::invalid_argument("KVL batch execution needs local v2 YCSB-E no-wait slots");
+    // The v2 tree retains value pointers. Stream requests are recycled after
+    // complete(), so store published values in per-worker stable storage.
+    const bool retain_values=cfg.official_ycsb_e_stream && dynamic_cast<BTreeLatch*>(&index);
+    std::vector<std::deque<std::uint64_t>> values(retain_values ? count : 0);
+    const bool classic=kvl || cfg.protocol==PolicyProtocol::Gap || cfg.protocol==PolicyProtocol::NextKey ||
         cfg.protocol==PolicyProtocol::PriorKey || cfg.protocol==PolicyProtocol::LometKrl ||
         cfg.protocol==PolicyProtocol::GraefeModes;
     std::vector<detail::KeyObservation> key_before(count),key_after(count);
@@ -217,6 +227,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 const auto id=begun.id;age=begun.age;active_attempt=true;
                 TxnResult outcome=TxnResult::Ok;
                 bool touched=false,pending_stale=false;
+                if(kvl && (txn.operations.size()!=1 || (txn.operations[0].kind!=OperationKind::Insert &&
+                   txn.operations[0].kind!=OperationKind::RangeRead)))
+                    throw std::invalid_argument("KVL slots require one scan or insert");
                 std::uint64_t early_in_attempt=0;
                 pending.clear();
                 const auto own_write=[&](idx_key_t key)->const IndexMutation* {
@@ -370,10 +383,10 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                 ++s.observe_calls;
                                 return detail::observe_keys(index,op,observed,true,&s.tree_access_ns);
                             };
-                            const bool named_protocol=cfg.protocol==PolicyProtocol::LometKrl ||
+                            const bool named_protocol=kvl || cfg.protocol==PolicyProtocol::LometKrl ||
                                 cfg.protocol==PolicyProtocol::PriorKey ||
                                 cfg.protocol==PolicyProtocol::GraefeModes;
-                            const bool enumerate_keys=cfg.protocol==PolicyProtocol::LometKrl ||
+                            const bool enumerate_keys=kvl || cfg.protocol==PolicyProtocol::LometKrl ||
                                 (cfg.protocol==PolicyProtocol::GraefeModes && cfg.named_fast_locks);
                             bool observed=false;
                             if(named_protocol) {
@@ -398,7 +411,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                 index.scan_range_into(range,rows);
                                 s.tree_access_ns+=ns(Clock::now()-scan_begin);++s.scan_calls;
                                 s.rows_scanned+=rows.size();
-                                const bool compare_keys=cfg.protocol==PolicyProtocol::LometKrl ||
+                                const bool compare_keys=kvl || cfg.protocol==PolicyProtocol::LometKrl ||
                                     (cfg.protocol==PolicyProtocol::GraefeModes && cfg.named_fast_locks);
                                 if(compare_keys) {
                                     auto expected=before.keys.begin();
@@ -487,11 +500,15 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                             auto& before=key_before[worker];auto& after=key_after[worker];
                             ++s.observe_calls;
                             if(!detail::observe_keys(index,op,before,true,&s.tree_access_ns)){outcome=TxnResult::Conflict;break;}
+                            // A unique stream request ID names the new RID for all its retries.
+                            if(kvl && !acquire(LockMode::X,KeyRangeEnt::point(txn.txn_id),LockKind::Record))break;
                             detail::key_plan(op,before,cfg.protocol,key_plans[worker]);
                             if(!acquire_key_plan())break;
+                            if(!kvl) {
                             ++s.observe_calls;
                             if(!detail::observe_keys(index,op,after,true,&s.tree_access_ns) ||
                                !detail::same_observation(before,after,false)){outcome=TxnResult::Conflict;break;}
+                            }
                         }
                         if(cfg.protocol==PolicyProtocol::Precision) {
                             if(!detail::precision_point_fused(op,acquire))break;
@@ -567,7 +584,29 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 if(outcome==TxnResult::Ok)outcome=prepare(id).result;
                 if(outcome==TxnResult::Ok) {
                     const auto insert_begin=Clock::now();
-                    const auto rc=index.apply_batch(pending);
+                    const bool retained=retain_values && !pending.empty() && !pending.front().remove;
+                    if(retained) {
+                        values[worker].push_back(*pending.front().value);
+                        pending.front().value=&values[worker].back();
+                    }
+                    RC rc=RCOK;
+                    if(kvl && !pending.empty()) {
+                        // Two IX writers can share a successor. Validate the actual
+                        // successor under the insertion latch before publishing.
+                        const auto& n=key_before[worker].lower;
+                        rc=index.insert_duplicate_guarded(pending.front().key,
+                            const_cast<std::uint64_t*>(pending.front().value),
+                            [&](const IndexKeyNeighbors& current) {
+                                return current.present==n.present && (n.present ||
+                                    (current.has_successor==n.has_successor &&
+                                     (!n.has_successor || current.successor==n.successor)));
+                            });
+                        if(rc==Abort) {
+                            if(retained)values[worker].pop_back();
+                            outcome=TxnResult::Conflict;
+                            rc=RCOK;
+                        }
+                    } else rc=index.apply_batch(pending);
                     s.insert_ns+=ns(Clock::now()-insert_begin);
                     if(rc==AbortCapacity){++s.lock_capacity_aborts;outcome=TxnResult::Conflict;}
                     else if(rc!=RCOK){++s.index_errors;outcome=TxnResult::Error;}

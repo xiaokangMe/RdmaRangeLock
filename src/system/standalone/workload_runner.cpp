@@ -55,7 +55,8 @@ static int run(int argc, char** argv) {
     auto& scheduled_hot_transactions = options.scheduled_hot_transactions;
     const bool classic_key = cc == "next-key" || cc == "gap-lock" || cc == "prior-key";
     const bool composite_key = cc == "lomet-krl" || cc == "graefe-modes";
-    const bool key_range_protocol = classic_key || composite_key;
+    const bool kvl=cc=="aries-kvl";
+    const bool key_range_protocol = classic_key || composite_key || kvl;
     // The compact real-leaf executor treats every duplicate Insert as an
     // insertion for split protection, so Deneva appends keep their leaf X.
     const bool compact_leaf_trace=cc=="hierarchical" && policy.leaf_hierarchy &&
@@ -117,7 +118,14 @@ static int run(int argc, char** argv) {
     StandaloneIndexSet indexes(index_name, order, config, policy, extra, trace,
                                 rdma_host, data_port, tree_timeout);
     BTreeIndex* index = &indexes.index();
-    if (cc == "aries-kvl")
+    const auto record_contexts=std::min(config.threads*policy.coroutines,trace.transactions().size());
+    const bool streamed_ycsb_e=official_stream!=nullptr;
+    const bool stream_slots = streamed_ycsb_e && (composite_key || kvl) && policy.named_fast_locks &&
+        policy.stream_key_slots && index_name=="v2" && !policy.shared_local_state &&
+        policy.coordinator_host.empty() && !policy.txn_state_port && record_contexts &&
+        policy.wait_policy==WaitPolicy::NoWait;
+    if(kvl && policy.key_lock_table=="compact") throw std::invalid_argument("KVL does not support compact locks");
+    if (kvl && !stream_slots)
         return run_aries_kvl_adapter(*index, index_name, trace, config, policy, order,
                                      official_stream.get());
     auto& griffin = indexes.griffin();
@@ -149,15 +157,9 @@ static int run(int argc, char** argv) {
     std::size_t active_connections = 0;
     RdmaFailureInfo rdma_failure{};
     std::int64_t rdma_failure_shard = -1;
-    const auto record_contexts=std::min(config.threads*policy.coroutines,trace.transactions().size());
-    const bool streamed_ycsb_e=official_stream!=nullptr;
     const bool compact_supported=!streamed_ycsb_e && cc=="record-2pl" && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         record_contexts && record_contexts<=RecordLockTable::max_contexts;
-    const bool stream_slots = streamed_ycsb_e && composite_key && policy.named_fast_locks &&
-        policy.stream_key_slots && index_name=="v2" && !policy.shared_local_state &&
-        policy.coordinator_host.empty() && !policy.txn_state_port && record_contexts &&
-        policy.wait_policy==WaitPolicy::NoWait;
     const bool compact_record=compact_supported && policy.record_lock_table!="generic";
     const bool compact_key_supported=!streamed_ycsb_e && (classic_key || cc=="graefe-modes") && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
@@ -217,7 +219,7 @@ static int run(int argc, char** argv) {
         throw std::invalid_argument("key metrics controls require compact key execution");
     if (measured) {
         const auto plain = cc.rfind("rdma-",0) == 0 ? cc.substr(5) : cc;
-        policy.protocol = plain == "none" ? PolicyProtocol::None : plain == "record-2pl" ? PolicyProtocol::Record : plain == "gap-lock" ? PolicyProtocol::Gap :
+        policy.protocol = kvl ? PolicyProtocol::AriesKvl : plain == "none" ? PolicyProtocol::None : plain == "record-2pl" ? PolicyProtocol::Record : plain == "gap-lock" ? PolicyProtocol::Gap :
             plain == "next-key" ? PolicyProtocol::NextKey : plain == "prior-key" ? PolicyProtocol::PriorKey : plain == "lomet-krl" ? PolicyProtocol::LometKrl :
             plain == "graefe-modes" ? PolicyProtocol::GraefeModes : plain == "predicate" ? PolicyProtocol::Predicate :
             plain == "exact-range" ? PolicyProtocol::ExactRange : plain == "precision-lock" ? PolicyProtocol::Precision :
@@ -314,7 +316,7 @@ static int run(int argc, char** argv) {
             rdma_failure=locks.last_failure(); rdma_failure_shard=locks.last_failure_shard();
         } else {
             if (stream_slots) {
-                const auto kind = policy.protocol == PolicyProtocol::LometKrl ?
+                const auto kind = kvl ? LockKind::NextKey : policy.protocol == PolicyProtocol::LometKrl ?
                     LockKind::LometKeyRange : LockKind::GraefeKeyRange;
                 StreamKeyLocks locks(record_contexts, kind,
                     std::min<std::size_t>(config.range_length, 256) + 2);

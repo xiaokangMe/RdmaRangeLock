@@ -8,7 +8,7 @@
 |---|---|---|
 | index=v2, cc=precision-lock | Jordan 1981 Lp/Lu 完整单键区间子集，含写前隐含读 | 统一本地 B+ 树 |
 | index=v2, cc=griffin-pl | Griffin membership PL + record strict 2PL | 统一本地 B+ 树；锁机制消融 |
-| index=griffin, cc=griffin-pl | 上述锁 + hash 点访问、key-only B+ 树扫描、异步同步线程 | 本地 Griffin 混合索引 |
+| index=griffin, cc=griffin | Griffin 成员保护 + hash 点访问、key-only B+ 树扫描、异步同步线程 | 本地 Griffin 混合索引 |
 | index=rdma, cc=rdma-precision-lock | 与本地相同的 Jordan Lp/Lu | 现有共享远端 B+ 树、锁槽、事务状态 |
 | index=rdma, cc=rdma-griffin-pl | 与本地相同的 Griffin membership/value 保护 | 现有共享远端 B+ 树；**不是远端混合 Griffin** |
 
@@ -32,14 +32,14 @@
 | Jordan §4.3：两阶段持锁 | src/txn/policy_workload.cpp | 共用 prepare_commit / 私有写集发布 / 统一释放；无提前释放 |
 | Griffin 算法2：Insert/Delete × Scan | GriffinPredicate/GriffinUpdate | 原文发布后检查改为分片内原子检查并发布，排除并发双方漏检 |
 | Griffin §V-A：索引实验未覆盖记录内容隔离 | PolicyProtocol::Griffin | 补 record S/X，允许统一多操作事务；不声称是原论文单操作实验 |
-| Griffin §IV：hash 点访问，树只存 key，扫描值回 hash 读取 | src/concurrency_control/griffin/griffin.cpp | 标准库分片 hash + 现有 BTreeLatch；不是原文 lock-free hash / OpenBwTree |
-| Griffin 算法1：同步后再删除 committed Lu | pending, queue, synchronize() | txn 层 active Lu 正常持有；提交阶段在 index 建立无 txn 身份的 pending 元数据，同步后才清除 |
+| Griffin §IV：hash 点访问，树只存 key，扫描值回 hash 读取 | src/concurrency_control/griffin/griffin.cpp | 原子开放寻址 hash + CAS 排序链表；不宣称是原文的 OpenBwTree 内部实现 |
+| Griffin 算法1：同步后再删除 committed Lu | pending, queue, synchronize() | txn 层 active Lu 正常持有；提交阶段建立无 txn 身份的 pending 元数据，扫描等待相关 key 同步后再读取，同步后清除 |
 | Griffin 算法1：abort 回滚未提交 hash 变动 | 共用事务 pending 私有写集 | 改为提交许可前不写 hash，abort 丢弃私有写集，无需物理回滚 |
 | Griffin 算法1：专用 sync manager | 专用线程 + FIFO 批次队列 | 条件变量按需唤醒，不采用定时轮询；不实现 PPL 的去中心化替代 |
 
 索引中的 pending 只表示已经提交、尚未复制到有序树的 key，不保存 txn ID、等待策略或事务锁。事务级 Lp/Lu 留在 src/txn 和 src/lock，遵守 index/lock 层边界。
 
-本地混合索引当前使用一个短期共享结构 fence 协调 hash 批次、pending 与树同步；扫描在读取期间持共享 fence，提交/同步持排他 fence。它是结构一致性适配，并非事务级锁；仍是一个性能串行点。不能据此宣称已复现原文无锁实现的扩展性或加速比。
+本地混合索引使用原子开放寻址 hash 与 CAS 排序链表，pending 队列提交记账使用短期结构 fence；扫描等待范围内 pending 复制完成后再读取。规范原型入口为 `--index griffin --cc griffin`，旧 `griffin-pl` 保留兼容，不代表 Griffin-PPL。内存回收采用生命周期保留节点，尚未复现原文完整的无锁回收方案，性能需单独验证。
 
 ## 正确性不变式
 
@@ -53,12 +53,12 @@
 
 ### Griffin
 
-- active membership Lu 阻挡相交扫描；扫描 Lp 阻挡相交成员变动。
+- active membership Lu 阻挡相交扫描；扫描 Lp 阻挡相交成员变动。已提交 Lu 在树同步完成前由 pending 保留保护，扫描等待相关区间同步完成后再读取。
 - 值更新只取 Record X；已存在 key 的 value-only Update 不进 Lu。缺失键 Update 是 upsert，必须取 Lu。
 - 扫描先取 Lp，再从有序树取 key，一次遍历后取对应 Record S，再回 hash/统一索引读取当前值。整个事务严格持锁，不依赖第二次 B+ 树扫描防幻读。
 - 私有 insert/delete 在提交前不影响 hash；读己之写/删由共用写集覆盖。
 - 提交 hash 批次与发布 pending 在同一排他结构 fence 内完成；扫描不能看到二者中间态。
-- 提交返回时可能树尚未同步，但相关 pending 仍在。扫描覆盖 pending key 时抛 IndexSyncPending 并中止该 attempt，不能返回缺失或过期 key。
+- 提交返回时可能树尚未同步，但相关 pending 仍在。扫描覆盖 pending key 时等待复制完成后继续，不返回缺失或过期 key，也不因该状态主动中止事务。
 - FIFO 应用完整批次，再撤销对应 pending 计数；同 key 跨批删除/重插不会乱序或提前解保护。
 - 队列满在任何 hash 修改之前返回 AbortCapacity；提交中途或同步故障将索引置为 failed，拒绝后续读写，事务层保留不确定写的锁并停止。
 - 失败状态在释放 shard/fence 前发布，读取在取得 shard latch 后复查；条件变量失败通知与等待谓词使用同一 fence，避免丢失唤醒。
@@ -92,7 +92,7 @@ build-shared/rrl_griffin_soak_test 3600
 
 griffin_queue_capacity / --griffin-queue-capacity：默认8192，允许1..1048576，单位是待处理提交批次，包含同步线程正在处理的一个批次，不是 key 数或事务锁槽数。队列满保守拒绝整个新批次，即使该批最终仅改值；这是当前容量行为，不是论文额外保证。
 
-CSV 末尾追加 index_sync_pending_aborts，旧列顺序保持。该项是树同步滞后导致的正常 attempt 中止，计入总中止与重试，**不计入 lock_conflicts**；不能把它解释成网络错误或单纯锁冲突。原有 committed-only 与含重试延迟、p50/p99/p999、阻塞/重试统计继续适用。
+CSV 保留 index_sync_pending_aborts 字段以兼容旧结果格式。原先该项统计因树同步滞后而主动中止的 attempt；本轮改为等待复制完成后继续，因此该字段在新实现中应为 0。原有 committed-only 与含重试延迟、p50/p99/p999、阻塞/重试统计继续适用。
 
 ## 验收记录
 
@@ -113,3 +113,7 @@ CSV 末尾追加 index_sync_pending_aborts，旧列顺序保持。该项是树�
 - 最新跨主机18/18通过：experiments/logs/precision-check-20261108-143400-969377。
 - 附加全热点探针发现：32个写者同时先持有相同 Lp 再请求 Lu 时，no-wait 可反复互相中止，有限重试内未必有提交。这不证明数据不一致，也不允许宣称无饥饿；精确累计验收采用16对有两个竞争者的键，保留全部提交和精确结果断言，不用 sleep/退避修饰协议。
 - 连续一小时结构压力验收 PASS：32线程，12828065次成员修改，272432次成功扫描，最终8221个键与参考集合完全一致。同步滞后拒绝159346727次，容量拒绝1264125060次，是结构压力探针的操作计数，不是正式事务中止率。日志 /tmp/rrl-griffin-soak.log。
+
+### Griffin 原型入口与同步等待调整（2026-12-13）
+
+将本地规范命令定为 `--index griffin --cc griffin`，`griffin-pl` 继续作为旧命令别名。范围扫描命中已提交未复制的 pending key 时，改为等待异步同步线程完成该范围复制，再持共享结构 fence 扫描，避免将本来可等待的复制间隙转成事务冲突重试。测试断言已相应改为验证扫描阻塞并在复制后返回结果。本轮按用户既有要求未编译、未运行测试或实验，故这项行为变更仍待后续验证。该入口不实现 Griffin-PPL，也不宣称与原型系统 lock-free 数据结构达到相同性能。

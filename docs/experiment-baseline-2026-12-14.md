@@ -1,11 +1,12 @@
 # 12 月 12 日至 14 日优化与后续实验交接
 
-在 .66 的 /home/dell/RDMARange/RdmaRangeLock 使用 rdma-deepseek。后续实验从包含以下两个提交的版本重新编译。12 月 11 日的 36e3b8c 缺少这批优化。保留每次运行的实际 HEAD、配置和标准输出。
+在 .66 的 /home/dell/RDMARange/RdmaRangeLock 使用 rdma-deepseek。后续实验从包含下表主仓提交的版本重新编译。12 月 11 日的 36e3b8c 缺少这批优化。保留每次运行的实际 HEAD、配置和标准输出。
 
 | 仓库 | 提交 | 内容 |
 |---|---|---|
 | RdmaRangeLock | fa51339 | 共享索引、锁管理、Griffin 和 ROLEX 代码、统一运行脚本 |
 | RdmaRangeLock | 4cdeb98 | 实验配置、绘图脚本、历史图表与 5 份 CSV，含一份 Griffin 冒烟数据 |
+| RdmaRangeLock | 9922cb5 | KVL 接入事务槽，修复流式请求插入值的生命周期 |
 | ROLEX-016a397 | a51be84 | .66 独立副本 local-compat 的兼容修改。主仓 integrations/rolex/upstream-016a397.patch 已包含相对上游 016a397 的源码差异 |
 
 历史图表与 CSV 来自提交前不同阶段的工作区，未以新基线重跑。Griffin 的 10k 数据与 2,097,152 键矩阵分开报告。
@@ -14,7 +15,7 @@
 
 | 工作日期 | 入口 | 实际改动及使用条件 |
 |---|---|---|
-| 12.12 | v2 / aries-kvl | 使用共享 BTreeLatch，在页 latch 内取事务锁并读取，锁住边界后继或 EOF。冲突等待后重新定位。仍使用 KVL 自己的锁管理器和适配器 |
+| 12.12 | v2 / aries-kvl | 使用共享 BTreeLatch，在页 latch 内取事务锁并读取，锁住边界后继或 EOF。冲突等待后重新定位。以上为旧适配器，仍用于非快速路径。9922cb5 起，本地 v2 流式 no-wait 开启命名快锁和事务槽时，三协议统一批量申请，KVL 插入在叶页内确认实际后继 |
 | 12.12–13 | v2 / lomet-krl、graefe-modes | 使用流式键锁槽。单机计时 YCSB-E、no-wait、named_fast_locks 和 stream_key_slots 均开启时，核对运行输出 key_lock_table 为 stream-slots。切换等待策略后要重新确认路径 |
 | 12.12–13 | v2 / precision-lock | 范围读登记谓词，点写用 PrecisionWrite 合并隐含点读与更新请求。解释加锁数时区分请求合并与冲突减少 |
 | 12.13 | griffin / griffin | 原子哈希槽、Harris 风格有序链表及异步同步。使用 griffin_1to64.py，单独报告索引差异。旧 11 月文档描述早期版本 |
@@ -28,7 +29,7 @@
 ```bash
 set -e
 cd ~/RDMARange/RdmaRangeLock
-git merge-base --is-ancestor 4cdeb98 HEAD
+git merge-base --is-ancestor 9922cb5 HEAD
 rev=$(git rev-parse --short HEAD)
 build="build-exp-$rev"
 run="four-$rev-$(date +%Y%m%d-%H%M%S)"
@@ -51,3 +52,7 @@ python3 scripts/run_local_matrix.py \
 - [KVL 实验说明](kvl-shared-index-experiment-handover-2026-12-12.md)
 - [ROLEX 双机编译部署与差异](rolex-upstream-2026-12-13.md)
 - [回滚率计算与旧数据纠正](rollback-rate-window-2026-12-14.md)
+
+## 6 线程三协议历史结果
+
+`kvl-krl-prior-6t-theta-v2.csv` 中 KVL 走旧适配器，`kvl-krl-prior-6t-theta-stream.csv` 的 27 行均为 stream-slots。这些数据来自提交前的工作区。旧配置用新脚本重跑时也可能启用新路径。归档的 rollback 图仅供追溯，不能用尝试级数据推断逻辑事务最终回滚率。

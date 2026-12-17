@@ -42,7 +42,8 @@ enum class WaitPolicy { NoWait, WaitDie, WoundWait };
 // Deneva's two range-lock layouts:
 //   Single: leaf/range S/X only (RDMA_SINGLE_RANGE_LOCK).
 //   Double: leaf/range S/X plus per-row S/X (RDMA_DOUBLE_RANGE_LOCK).
-enum class Granularity { Single, Double };
+// Middle fixes ONE granularity per index. Mixed choices require intent locks.
+enum class Granularity { Single, Double, Middle };
 
 struct Entry {
     idx_key_t key{0};
@@ -54,6 +55,7 @@ struct Entry {
 };
 
 struct Metrics {
+    std::uint64_t parent_s_acquires{0}, parent_x_acquires{0};
     std::uint64_t leaf_s_acquires{0};
     std::uint64_t leaf_x_acquires{0};
     std::uint64_t leaf_conflicts{0};

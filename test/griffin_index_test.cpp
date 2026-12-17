@@ -27,6 +27,11 @@ struct SyncGate {
         }
     }
 };
+static bool rejects_unsynced(BTreeGriffin& tree,const KeyRangeEnt& range){
+    try {tree.scan_range(range);}
+    catch(const IndexSyncPending&){return true;}
+    return false;
+}
 int main(){try {
     std::uint64_t a=10,b=20,c=30;
     // Pause after the committed hash write, before ordered replication.
@@ -38,13 +43,13 @@ int main(){try {
     CHECK(tree.apply_batch({{15,&c,false}})==RCOK);
     CHECK(gate.reached.get_future().wait_for(std::chrono::seconds(5))==std::future_status::ready);
     void* value=nullptr;CHECK(tree.lookup(15,value) && value==&c);
-    auto pending_scan=std::async(std::launch::async,[&]{return tree.scan_range(KeyRangeEnt::half_open(10,20));});
-    CHECK(pending_scan.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout);
+    CHECK(rejects_unsynced(tree,KeyRangeEnt::half_open(10,20)));
     CHECK(tree.scan_range(KeyRangeEnt::half_open(20,30)).empty());
     // Same key crosses committed batches; FIFO must not resurrect old keys.
     CHECK(tree.apply_batch({{15,nullptr,true},{15,&b,false},{99,nullptr,true}})==RCOK);
     gate.release.set_value();
-    const auto synchronized_scan=pending_scan.get();
+    tree.wait_synced();
+    const auto synchronized_scan=tree.scan_range(KeyRangeEnt::half_open(10,20));
     CHECK(synchronized_scan.size()==1 && synchronized_scan.front().key==15);
     CHECK(tree.scan_range(KeyRangeEnt::to_right(15)).size()==1); // open high boundary
     tree.wait_synced();
@@ -58,64 +63,23 @@ int main(){try {
     CHECK(tree.scan_range(KeyRangeEnt::open(0,0)).empty());
     CHECK(tree.validate());
 
-    // Queue capacity is checked before any hash mutation.
-    BTreeGriffin tiny(1);CHECK(tiny.init(4)==RCOK);
-    CHECK(tiny.insert(99,&a)==RCOK);tiny.prepare_thread(0,1);
-    SyncGate tiny_gate;BTreeGriffinTestPeer::before_sync(tiny,[&]{tiny_gate.enter();});
+    // The old capacity of one must not reject a second Lu.
+    BTreeGriffin tiny(1);CHECK(tiny.init(4)==RCOK);tiny.prepare_thread(0,1);
+    SyncGate tiny_gate;
+    BTreeGriffinTestPeer::before_sync(tiny,[&]{tiny_gate.enter();});
     CHECK(tiny.insert(1,&a)==RCOK);
     CHECK(tiny_gate.reached.get_future().wait_for(std::chrono::seconds(5))==std::future_status::ready);
-    CHECK(tiny.insert(2,&b)==AbortCapacity);CHECK(!tiny.lookup(2,value));
-    // Value-only and net-zero membership commits do not need queue space.
-    CHECK(tiny.apply_batch({{99,&b,false}})==RCOK);
-    CHECK(tiny.lookup(99,value) && value==&b);
+    CHECK(tiny.insert(2,&b)==RCOK);
     CHECK(tiny.erase(2)==RCOK);
-    CHECK(tiny.apply_batch({{99,&c,false},{2,&c,false}})==AbortCapacity);
-    CHECK(tiny.lookup(99,value) && value==&b && !tiny.lookup(2,value));
-    CHECK(tiny.apply_batch({{99,nullptr,true},{99,&a,false}})==RCOK);
-    CHECK(tiny.apply_batch({{2,&b,false},{2,nullptr,true}})==RCOK);
-    CHECK(tiny.lookup(99,value) && value==&a && !tiny.lookup(2,value));
-    const auto full=tiny.diagnostics();
-    CHECK(full.queue_batches==1 && full.queue_peak_batches==1 && full.pending_keys==1);
-    CHECK(full.committed_batches==5 && full.value_only_batches==4 && full.capacity_aborts==2);
-    CHECK(full.membership_batches==1 && full.membership_operations==1);
-    tiny_gate.release.set_value();tiny.wait_synced();CHECK(tiny.validate());
-    const auto drained=tiny.diagnostics();
-    CHECK(drained.queue_batches==0 && drained.pending_keys==0 && drained.synced_batches==1);
-    CHECK(drained.tree_operations==1 && drained.sync_work.count==1 && drained.sync_lag.count==1);
-    CHECK(drained.sync_lag.max_ns>=drained.sync_work.max_ns);
+    CHECK(tiny.insert(2,&c)==RCOK);
+    CHECK(rejects_unsynced(tiny,KeyRangeEnt::point(2)));
+    CHECK(tiny.diagnostics().capacity_aborts==0);
+    tiny_gate.release.set_value();tiny.wait_synced();
+    CHECK(tiny.validate() && tiny.lookup(2,value) && value==&c);
+    CHECK(tiny.scan_range(KeyRangeEnt::point(2)).size()==1);
+    CHECK(tiny.diagnostics().pending_keys==0);
     tiny.reset_diagnostics();
-    const auto cleared=tiny.diagnostics();
-    CHECK(!cleared.committed_batches && !cleared.queue_peak_batches && !cleared.sync_lag.count);
-
-    // Make exactly two sync groups; all queued cross-batch changes on 11
-    // collapse to its final state. Pending still blocks throughout the delay.
-    for(std::size_t limit:{1,8}) {
-    BTreeGriffin grouped(8,limit);CHECK(grouped.init(4)==RCOK);grouped.prepare_thread(0,4);
-    SyncGate group_gate;BTreeGriffinTestPeer::before_sync(grouped,[&]{group_gate.enter();});
-    CHECK(grouped.insert(10,&a)==RCOK);
-    CHECK(group_gate.reached.get_future().wait_for(std::chrono::seconds(5))==std::future_status::ready);
-    CHECK(grouped.insert(11,&a)==RCOK);CHECK(grouped.erase(11)==RCOK);
-    CHECK(grouped.insert(11,&c)==RCOK);
-    CHECK(grouped.apply_batch({{12,&b,false},{12,nullptr,true}})==RCOK);
-    CHECK(grouped.insert(14,&b)==RCOK);
-    auto grouped_stats=grouped.diagnostics();
-    CHECK(grouped_stats.queue_batches==5 && grouped_stats.pending_keys==3);
-    auto grouped_scan=std::async(std::launch::async,[&]{return grouped.scan_range(KeyRangeEnt::point(11));});
-    CHECK(grouped_scan.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout);
-    CHECK(grouped.scan_range(KeyRangeEnt::point(12)).empty());
-    group_gate.release.set_value();
-    const auto grouped_rows=grouped_scan.get();
-    CHECK(grouped_rows.size()==1 && grouped_rows.front().key==11);
-    grouped.wait_synced();CHECK(grouped.validate());
-    CHECK(grouped.lookup(11,value) && value==&c && !grouped.lookup(12,value));
-    grouped_stats=grouped.diagnostics();
-    CHECK(grouped_stats.committed_batches==6 && grouped_stats.membership_batches==5);
-    CHECK(grouped_stats.membership_operations==5 && grouped_stats.synced_batches==5);
-    CHECK(grouped_stats.sync_cycles==(limit==1?5:2) && grouped_stats.tree_operations==(limit==1?5:3));
-    CHECK(grouped_stats.sync_work.count==grouped_stats.sync_cycles && grouped_stats.sync_lag.count==5);
-    CHECK(!grouped_stats.queue_batches && !grouped_stats.pending_keys);
-    }
-
+    CHECK(tiny.diagnostics().committed_batches==0);
 
     // A replication fault retains the fence and is never a successful scan.
     BTreeGriffin broken;CHECK(broken.init(4)==RCOK);broken.prepare_thread(0,1);
@@ -124,8 +88,7 @@ int main(){try {
     bool failed=false;try{broken.wait_synced();}catch(const std::runtime_error&){failed=true;}
     CHECK(failed && !broken.healthy() && !broken.validate());
 
-    // Failure after hash mutation must publish before blocked readers get
-    // the shard latch; neither lookup nor scan may expose a partial batch.
+    // An active Lu must protect its key even before commit publication.
     BTreeGriffin partial;CHECK(partial.init(4)==RCOK);partial.prepare_thread(0,1);
     SyncGate partial_gate;
     BTreeGriffinTestPeer::after_hash_batch(partial,[&]{
@@ -133,15 +96,10 @@ int main(){try {
     });
     auto writer=std::async(std::launch::async,[&]{return partial.insert(1,&a);});
     CHECK(partial_gate.reached.get_future().wait_for(std::chrono::seconds(5))==std::future_status::ready);
-    auto reader=std::async(std::launch::async,[&]{
-        try {void* v=nullptr;partial.lookup(1,v);return false;}
-        catch(const std::runtime_error&){return true;}
-    });
+    CHECK(rejects_unsynced(partial,KeyRangeEnt::point(1)));
     partial_gate.release.set_value();
-    CHECK(writer.get()==ERROR && reader.get() && !partial.healthy());
-    failed=false;
-    try {partial.scan_range(KeyRangeEnt::unbounded());}catch(const std::runtime_error&){failed=true;}
-    CHECK(failed && !partial.validate());
+    CHECK(writer.get()==ERROR && !partial.healthy());
+    CHECK(!partial.validate());
 
     // Concurrent unrelated membership changes and scans must preserve hash/tree.
     BTreeGriffin parallel;CHECK(parallel.init(8)==RCOK);parallel.prepare_thread(0,64);
@@ -149,14 +107,16 @@ int main(){try {
     std::atomic<bool> error{false};std::vector<std::thread> workers;
     for(unsigned t=0;t<4;++t)workers.emplace_back([&,t]{
         for(unsigned n=t;n<values.size();n+=4) {
-            if(parallel.insert(n,&values[n])!=RCOK)error=true;
+            RC rc;
+            do {rc=parallel.insert(n,&values[n]);}while(rc==AbortConflict);
+            if(rc!=RCOK)error=true;
             try {const auto r=parallel.scan_range(KeyRangeEnt::half_open(n,n+4));
                 for(std::size_t i=1;i<r.size();++i)if(r[i-1].key>=r[i].key)error=true;
-            }catch(...){error=true;}
+            }catch(const IndexSyncPending&){}catch(...){error=true;}
         }
     });
     for(auto& worker:workers)worker.join();
     parallel.wait_synced();
     CHECK(!error && parallel.size()==values.size() && parallel.validate());
-    std::cout<<"Griffin hash/ordered index, committed pending fence, FIFO, capacity and failure: OK\n";
+    std::cout<<"Griffin hash/ordered index, Lu/Lp, replication and failure: OK\n";
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

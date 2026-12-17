@@ -60,6 +60,12 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         }
         if (option == "--workload") config.kind = WorkloadTrace::parse_kind(value);
         else if (option == "--index") index_name = value;
+        else if(option=="--griffin-paper")policy.griffin_paper=value;
+        else if(option=="--griffin-pause-ms"){
+            auto n=parse_unsigned(value,option);
+            if(n>30)throw std::invalid_argument("paper pause exceeds 30ms");
+            policy.griffin_pause_ms=n;
+        }
         else if(option=="--griffin-sync-batch-limit")griffin_sync_limit=parse_unsigned(value,option);
         else if(option=="--griffin-queue-capacity")griffin_queue=parse_unsigned(value,option);
         else if (option == "--cc") cc = value;
@@ -255,7 +261,7 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         } else throw std::invalid_argument("unknown option: " + option);
     }
 
-    if(extra.citron_tree_height>10 || !extra.citron_k || extra.citron_k>2 || !extra.citron_m || extra.citron_m>16 ||
+    if(extra.citron_tree_height>((cc=="citron" && official_ycsb_e(config.kind))?15u:10u) || !extra.citron_k || extra.citron_k>2 || !extra.citron_m || extra.citron_m>16 ||
        !extra.citron_wait_us || extra.citron_wait_us>1000000 || extra.rolex_hugepages>1 ||
        !extra.rolex_segment_keys || extra.rolex_segment_keys>16777216 || extra.rolex_epsilon>16777216)
         throw std::invalid_argument("Citron/ROLEX geometry bounds");
@@ -268,7 +274,41 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
     if(index_name=="rolex" || index_name=="rolex-rdma")measured=true;
     if (index_name == "btree_latch_coupling") index_name = "v2";
     if (index_name == "btree_single") index_name = "v1";
+    if (cc=="deneva-middle") cc="deneva-middle-range-lock";
+    if (cc=="deneva-middle-range-lock") {
+        if (index_name!="v2" || !official_ycsb_e(config.kind) || policy.coroutines!=1 ||
+            policy.coordinator_port || policy.txn_state_port || lock_only)
+            throw std::invalid_argument("Deneva Middle requires standalone v2 YCSB-E, one context");
+        measured=true;
+    }
     if (cc == "record-level-strict-2pl") cc = "record-2pl";
+    if(cc=="griffin-ppl"){
+        policy.griffin_ppl=true;
+        cc="griffin";
+        if(policy.coroutines!=1 || (!official_ycsb_e(config.kind) && policy.griffin_paper.empty()))
+            throw std::invalid_argument("Griffin-PPL requires single-operation YCSB-E or paper mode");
+        policy.use_coroutines=false;
+    }
+    if(policy.griffin_pause_ms && policy.griffin_paper!="e")
+        throw std::invalid_argument("paper pause requires --griffin-paper e");
+    if(!policy.griffin_paper.empty()){
+        const auto& mode=policy.griffin_paper;
+        if((mode!="a" && mode!="e" && mode!="scan" && mode!="insert" && mode!="ppl-heavy" && mode!="ppl-a") ||
+           index_name!="griffin" || (cc!="griffin" && cc!="bw-rescan") ||
+           !config.duration_seconds || policy.coroutines!=1 || hot_schedule)
+            throw std::invalid_argument("paper: --index griffin --cc griffin|bw-rescan --griffin-paper a|e|scan|insert|ppl-a|ppl-heavy --duration N");
+        policy.bw_rescan=cc=="bw-rescan";
+        if(policy.bw_rescan)cc="griffin"; // shared driver, separate reported algorithm
+        config.kind=WorkloadKind::YcsbA;
+        config.key_count=100000;
+        config.operations_per_transaction=1;
+        config.transaction_count=config.threads;
+        config.range_length=100;
+        config.zipf_theta=0;
+        policy.max_attempts=1;
+        policy.use_coroutines=false;
+        measured=true;
+    }
     if(cc=="record-2pl" && !measured){policy.max_attempts=1;policy.use_coroutines=false;measured=true;}
     const bool classic_key=cc=="next-key" || cc=="gap-lock" || cc=="prior-key";
     const bool composite_key=cc=="lomet-krl" || cc=="graefe-modes";
@@ -290,7 +330,7 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         throw std::invalid_argument("hot-schedule requires finite local record-2pl with at least two OS threads");
     if(policy.record_lock_table!="auto" && cc!="record-2pl")
         throw std::invalid_argument("record-lock-table is for local record-2pl only");
-    const std::set<std::string> protocols{"none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl", "aries-kvl", "leaf-range-kvl", "deneva-single-range-lock", "deneva-double-range-lock", "deneva-single-leaf-range-kvl", "deneva-double-leaf-range-kvl"};
+    const std::set<std::string> protocols{"none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl", "aries-kvl", "leaf-range-kvl", "deneva-single-range-lock", "deneva-middle-range-lock", "deneva-double-range-lock", "deneva-single-leaf-range-kvl", "deneva-double-leaf-range-kvl"};
     if (index_name=="rolex-upstream" || index_name=="rolex-one-sided") {
         if (cc!="none" || !official_ycsb_e(config.kind) || policy.coroutines!=1 ||
             !policy.coordinator_host.empty() || policy.txn_state_port || policy.wait_policy!=WaitPolicy::NoWait)

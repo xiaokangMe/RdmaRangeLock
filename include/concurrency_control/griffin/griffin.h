@@ -7,9 +7,12 @@ namespace rrl {
 // Transient structural staleness, not a data/transport fault. The txn driver
 // aborts this attempt rather than returning an incomplete range result.
 struct IndexSyncPending : std::runtime_error {
-    IndexSyncPending():std::runtime_error("Griffin committed key not synchronized"){}
+    bool active;
+    explicit IndexSyncPending(bool a=false):std::runtime_error("Griffin scan overlaps active or unsynchronized Lu"),active(a){}
 };
 
+// Historical pending_keys fields count retained Lu changes (including
+// repeated keys across different batches), not distinct key cardinality.
 struct GriffinDiagnostics {
     std::uint64_t queue_batches{0},queue_peak_batches{0},pending_keys{0},pending_peak_keys{0};
     std::uint64_t committed_batches{0},membership_batches{0},membership_operations{0},value_only_batches{0};
@@ -18,12 +21,33 @@ struct GriffinDiagnostics {
 };
 
 // Griffin §III/IV: hash is authoritative; the ordered index stores only keys.
-// This class contains no transaction IDs, lock grants or wait-policy state.
-// Transaction-level Lp/Lu and record locking remain in src/txn and src/lock.
+// One Transaction per attempt, including retries. Its destructor aborts on unwind.
 class BTreeGriffin final : public BTreeIndex {
+    struct Impl;
+    struct Entry;
 public:
+    class Transaction {
+        Impl* p;
+        Entry* first=nullptr;
+        Entry* last=nullptr;
+        size_t worker;
+        bool doomed=false;
+        void publish(Entry*,bool);
+    public:
+        explicit Transaction(const BTreeGriffin* index,size_t worker=0);
+        Transaction(const Transaction&)=delete;
+        Transaction& operator=(const Transaction&)=delete;
+        ~Transaction();
+        RC write(const IndexMutation&,bool unique=false);
+        bool published() const{return first!=nullptr;}
+        void scan(const KeyRangeEnt&,std::vector<KeyValue>&,size_t key_limit=0);
+        void finish(bool commit) noexcept;
+    };
     explicit BTreeGriffin(std::size_t queue_capacity=8192,std::size_t sync_batch_limit=64);
     ~BTreeGriffin() override;
+    void enable_ppl(size_t workers);
+    void enable_rescan_baseline();
+    void baseline_scan(const KeyRangeEnt&,std::vector<KeyValue>&,size_t limit=100) const;
     RC init(std::size_t) override;
     RC insert(idx_key_t,void*) override;
     RC erase(idx_key_t) override;
@@ -41,7 +65,6 @@ public:
     void reset_diagnostics();
 private:
     friend struct BTreeGriffinTestPeer;
-    struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 } // namespace rrl

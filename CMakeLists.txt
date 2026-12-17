@@ -23,10 +23,14 @@ target_compile_options(rrl_index PRIVATE -Wall -Wextra -Wpedantic)
 add_library(rrl_index_latch STATIC src/storage/index/v2_btree_latch.cpp)
 target_include_directories(rrl_index_latch PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_compile_options(rrl_index_latch PRIVATE -Wall -Wextra -Wpedantic)
-add_library(rrl_index_griffin STATIC src/concurrency_control/griffin/griffin.cpp)
+add_library(rrl_index_griffin STATIC src/concurrency_control/griffin/griffin.cpp
+    third_party/openbwtree/src/bwtree.cpp)
+target_include_directories(rrl_index_griffin SYSTEM PRIVATE third_party/openbwtree/src)
+target_compile_definitions(rrl_index_griffin PRIVATE BWTREE_NODEBUG USE_OLD_EPOCH)
+target_compile_options(rrl_index_griffin PRIVATE -mcx16)
 target_include_directories(rrl_index_griffin PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_compile_options(rrl_index_griffin PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rrl_index_griffin PUBLIC rrl_index_latch)
+target_link_libraries(rrl_index_griffin PUBLIC rrl_index_latch atomic)
 # Optional GPL-3.0 ROLEX adapter. Default six-version build has no dependency.
 option(RRL_ENABLE_ROLEX "Build the optional GPL-3.0 local ROLEX adapter" OFF)
 if(RRL_ENABLE_ROLEX)
@@ -36,6 +40,7 @@ if(RRL_ENABLE_ROLEX)
   target_compile_options(rrl_index_rolex PRIVATE -Wall -Wextra)
 endif()
 add_library(rrl_citron STATIC
+    src/concurrency_control/citron/stream.cpp
     third_party/citron/src/backend.cpp
     third_party/citron/src/backends.cpp
     third_party/citron/src/client.cpp

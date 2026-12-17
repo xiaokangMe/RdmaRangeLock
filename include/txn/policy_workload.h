@@ -7,6 +7,9 @@ class LocalNativePolicyState;
 class OfficialYcsbEStream;
 enum class PolicyProtocol { Record, Gap, NextKey, Hierarchy, Predicate, None, ExactRange, PriorKey, Precision, Griffin, LometKrl, GraefeModes, LeafRange, AriesKvl };
 struct PolicyRunConfig {
+    std::string griffin_paper;
+    bool bw_rescan=false,griffin_ppl=false;
+    unsigned griffin_pause_ms=0;
     // Local record-only backend; auto keeps generic for unsupported geometry.
     std::string retry_backoff{"adaptive"};
     std::string record_lock_table{"auto"};
@@ -72,6 +75,7 @@ struct PolicyStats {
     std::uint64_t warmup_committed{0},warmup_aborted{0},warmup_elapsed_ns{0};
     std::uint64_t coroutine_switches{0},state_rdma_operations{0};
     std::uint64_t deneva_early_inserts{0},deneva_early_unlocks{0},deneva_split_aborts{0},deneva_partial_write_aborts{0};
+    std::uint64_t paper_insert_c{},paper_insert_r{},paper_scan_c{},paper_scan_r{};
     std::uint64_t index_pending_aborts{0};
     std::uint64_t active_workers{0},workers_without_commit{0},worker_min_committed{0},worker_max_committed{0};
     std::uint64_t logical_started{0},unfinished{0},logical_failed{0},retries{0},max_retries{0};

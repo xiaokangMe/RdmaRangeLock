@@ -31,6 +31,7 @@ int main(int argc,char** argv) {try {
                 const auto rc=tree.apply_batch(batch);
                 if(rc==RCOK){present[k]=!present[k];++mutations;}
                 else if(rc==AbortCapacity)++capacity;
+                else if(rc==AbortConflict)continue;
                 else throw std::runtime_error("mutation failed");
                 if(n%8==0) {
                     try {

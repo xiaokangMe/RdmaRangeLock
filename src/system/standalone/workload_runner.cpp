@@ -7,7 +7,7 @@
 #include "concurrency_control/lock_manager/hierarchy_lock_table.h"
 #include "system/standalone/index_set.h"
 // ROLEX declarations are dependency-free; definitions are linked only when enabled.
-#include "citron/citron_lock_manager.h"
+#include "concurrency_control/citron/stream.h"
 #include "concurrency_control/lock_manager/remote_lock_manager.h"
 #include "concurrency_control/lock_manager/object_lock_manager.h"
 #include "../../concurrency_control/hierarchy/leaf_hierarchy.h"
@@ -45,8 +45,7 @@ static int run(int argc, char** argv) {
     auto& rdma_port = options.rdma_port;
     auto& data_port = options.data_port;
     auto& tree_timeout = options.tree_timeout;
-    auto& griffin_queue = options.griffin_queue;
-    auto& griffin_sync_limit = options.griffin_sync_limit;
+
     auto& rdma_connections = options.rdma_connections;
     auto& csv = options.csv;
     auto& bucket_auto = options.bucket_auto;
@@ -70,7 +69,8 @@ static int run(int argc, char** argv) {
         throw std::invalid_argument("Deneva duplicate Insert supports local record/range/fixed-bucket protocols; physical hierarchy requires explicit legacy-upsert");
     if(deneva_insert_trace(config) && index_name!="v2")
         throw std::invalid_argument("Deneva duplicate Insert currently requires local v2; use explicit legacy-upsert for other backends");
-    auto trace = WorkloadTrace::generate(config);
+    auto trace = policy.griffin_paper.empty()?WorkloadTrace::generate(config):
+        WorkloadTrace::from_transactions(config,std::vector<TransactionTrace>(config.threads,TransactionTrace{0,{Operation{}}}));
     std::unique_ptr<OfficialYcsbEStream> official_stream;
     if(measured && official_ycsb_e(config.kind))
         official_stream=std::make_unique<OfficialYcsbEStream>(config,config.threads*policy.coroutines);
@@ -82,8 +82,9 @@ static int run(int argc, char** argv) {
     const bool deneva_double =
         cc == "deneva-double-range-lock" ||
         cc == "deneva-double-leaf-range-kvl";
-    if (deneva_single || deneva_double)
-        return run_leaf_range_kvl_adapter(trace, config, policy, order, deneva_double, official_stream.get());
+    const bool deneva_middle = cc == "deneva-middle-range-lock";
+    if (deneva_single || deneva_double || deneva_middle)
+        return run_leaf_range_kvl_adapter(trace, config, policy, order, deneva_double, official_stream.get(), deneva_middle);
     if(hot_schedule) {
         std::unordered_map<idx_key_t,std::size_t> write_frequency;
         for(const auto& txn:trace.transactions())for(const auto& op:txn.operations)
@@ -152,6 +153,11 @@ static int run(int argc, char** argv) {
     RunStats stats;
     RemoteLockManager::Diagnostics rdma_diag{};
     citron::CitronLockManager::Diagnostics citron_diag{};
+    const bool citron_stream=cc=="citron" && streamed_ycsb_e;
+    const auto citron_height=extra.citron_tree_height ? extra.citron_tree_height :
+        (citron_stream ? 11 : (cc=="citron" || cc=="rdma-citron") ? derive_citron_tree_height(trace.max_key()) : 0);
+    auto citron_final_height=citron_height;
+    unsigned citron_key_shift=0;
     rolex::port::RolexDiagnostics rolex_diag{};
     // 0 on every non-RDMA protocol: no connection was opened for this run.
     std::size_t active_connections = 0;
@@ -248,8 +254,8 @@ static int run(int argc, char** argv) {
             citron::LockManagerConfig citron_config;
             citron_config.server_host = cc == "rdma-citron" ? rdma_host : std::string{};
             citron_config.server_port = rdma_port;
-            citron_config.tree_height = extra.citron_tree_height ? static_cast<int>(extra.citron_tree_height) : derive_citron_tree_height(trace.max_key());
-            if(trace.max_key()>=citron::SegmentTree(citron_config.tree_height).units())
+            citron_config.tree_height = static_cast<int>(citron_height);
+            if(!citron_stream && trace.max_key()>=citron::SegmentTree(citron_config.tree_height).units())
                 throw std::invalid_argument("Citron tree capacity does not cover workload keys");
             citron_config.lock_budget=policy.lock_budget;
             citron_config.client.k=extra.citron_k;citron_config.client.m=extra.citron_m;
@@ -258,14 +264,38 @@ static int run(int argc, char** argv) {
             citron_config.client.lock_deadline_ns = std::max<std::uint64_t>(20000000,citron_config.client.t_wait_ns);
             citron_config.client.leaf_starvation_ns = 2000000;
             citron_config.no_wait = true;
-            citron::CitronLockManager locks(citron_config);
-            std::uint64_t citron_ops_start=0;
-            policy.measurement_begin=[&]{snapshot_data();locks.reset_diagnostics();citron_ops_start=locks.diagnostics().rdma_operations;};
-            stats = run_policy_workload(*index, locks, trace, policy);
-            citron_diag = locks.diagnostics();citron_diag.rdma_operations-=citron_ops_start;
-            stats.rdma_operations=citron_diag.rdma_operations;
-            if(cc=="rdma-citron")active_connections=citron_diag.sessions;
-            if(locks.get_lock_count())++stats.lock_release_failures;
+            auto execute_citron=[&](auto& locks) {
+                std::uint64_t ops_start=0;
+                policy.measurement_begin=[&]{
+                    snapshot_data();
+                    locks.reset_diagnostics();
+                    ops_start=locks.diagnostics().rdma_operations;
+                };
+                stats=run_policy_workload(*index,locks,trace,policy);
+                policy.measurement_begin={};
+                citron_diag=locks.diagnostics();
+                citron_diag.rdma_operations-=ops_start;
+                stats.rdma_operations=citron_diag.rdma_operations;
+                if(cc=="rdma-citron")active_connections=citron_diag.sessions;
+                if(locks.get_lock_count())++stats.lock_release_failures;
+            };
+            if(citron_stream){
+                if(index_name!="v2" || policy.coroutines!=1 || policy.txn_state_port ||
+                   !policy.coordinator_host.empty())
+                    throw std::invalid_argument("Citron stream requires standalone v2 and one context per thread");
+                // Address resolution is fixed for this run. The input record count
+                // is a sizing hint only, never a live physical key bound.
+                unsigned address_height=std::max<unsigned>(11,citron_height);
+                while(address_height<15 && (64ULL<<(2*address_height))<config.key_count)
+                    ++address_height;
+                citron::Stream locks(citron_config,address_height);
+                execute_citron(locks);
+                citron_final_height=locks.current_height();
+                citron_key_shift=locks.key_shift();
+            }else{
+                citron::CitronLockManager locks(citron_config);
+                execute_citron(locks);
+            }
         } else if(policy.leaf_hierarchy || policy.dag_hierarchy || policy.native_object_locks) {
             ObjectLockManager locks;
             if(policy.dag_hierarchy && !locks.configure_dag(config.hierarchy_bucket_width,policy.hierarchy_index_paths))
@@ -371,6 +401,12 @@ static int run(int argc, char** argv) {
     }
 
     // Snapshot before validate() drains the remaining replication queue.
+    const bool paper=!policy.griffin_paper.empty();
+    const auto workload_label=policy.griffin_paper.empty()?std::string(WorkloadTrace::name(config.kind)):
+        "griffin-paper-"+policy.griffin_paper+"-"+std::to_string(policy.griffin_pause_ms)+"ms";
+    const auto cc_label=policy.griffin_ppl?"griffin-ppl":policy.bw_rescan?"bw-rescan":cc;
+    const bool griffin_lists=index_name=="griffin" &&
+        policy.wait_policy==WaitPolicy::NoWait && policy.coordinator_host.empty() && !policy.txn_state_port;
     const auto griffin_diag=index_name=="griffin"?griffin.diagnostics():GriffinDiagnostics{};
     // Quiescent structure validation is outside the recorded workload window.
     const auto data_ops=data_ops_value()-data_ops_start;
@@ -412,15 +448,16 @@ static int run(int argc, char** argv) {
         std::cout << ",active_workers,workers_without_commit,worker_min_committed,worker_max_committed";
         std::cout << ",citron_lock_calls,citron_grants,citron_aborts,citron_errors,citron_unlock_calls,citron_unlock_failures,citron_rdma_operations,citron_sessions,citron_shared_mapped_to_exclusive";
         std::cout << ",rolex_segments,rolex_leaves,rolex_live_keys,rolex_splits,rolex_removals,rolex_model_exact,rolex_model_corrected,rolex_model_fallbacks,rolex_arena_bytes,rolex_build_ns,rolex_mapping";
-        std::cout << ",citron_tree_height,citron_k,citron_m,citron_wait_us,citron_lock_semantics,rolex_epsilon,rolex_segment_keys,rolex_arena_leaves,rolex_hugepages";
+        std::cout << ",citron_tree_height,citron_final_height,citron_growth_levels,citron_key_shift,citron_k,citron_m,citron_wait_us,citron_lock_semantics,rolex_epsilon,rolex_segment_keys,rolex_arena_leaves,rolex_hugepages";
         std::cout << ",precision_lock_table,precision_lock_bytes,precision_plan_bytes,precision_state_bytes,precision_held_capacity_bytes,precision_latency,precision_statistics";
         std::cout << ",record_lock_table,record_lock_bytes,record_directory_bytes,record_state_bytes,record_held_capacity_bytes,record_latency,record_statistics,hot_schedule,scheduled_hot_key,scheduled_hot_transactions";
         std::cout << ",exact_lock_table,exact_lock_bytes,exact_state_bytes,exact_held_capacity_bytes,exact_plan_bytes,exact_latency,exact_statistics";
         std::cout << ",key_lock_table,key_lock_bytes,key_directory_bytes,key_state_bytes,key_held_capacity_bytes,key_latency,key_statistics";
         std::cout << ",hierarchy_lock_table,hierarchy_lock_bytes,hierarchy_state_bytes,hierarchy_held_capacity_bytes,hierarchy_lease_bytes,hierarchy_plan_bytes,hierarchy_cas_retries,hierarchy_implicit_root,hierarchy_padded,hierarchy_latency,hierarchy_statistics";
         std::cout << ",retry_backoff,retry_backoff_count,retry_backoff_total_ns,committed_read_only,committed_with_writes";
+        if(paper)std::cout<<",paper_insert_c,paper_insert_r,paper_scan_c,paper_scan_r";
         std::cout << '\n';
-        std::cout << WorkloadTrace::name(config.kind) << ',' << index_name << ',' << cc << ',' << config.threads << ','
+        std::cout << workload_label << ',' << index_name << ',' << cc_label << ',' << config.threads << ','
                   << stats.transactions << ',' << stats.committed << ',' << stats.aborted << ',' << stats.operations << ','
                   << stats.reads << ',' << stats.updates << ',' << stats.inserts << ',' << stats.deletes << ','
                   << stats.range_reads << ',' << stats.rows_found << ',' << stats.rows_scanned << ',' << stats.rows_rechecked << ',' << stats.tree_access_ns << ',' << stats.insert_ns << ','
@@ -468,7 +505,7 @@ static int run(int argc, char** argv) {
                   << ',' << stats.policy.warmup_elapsed_ns << ',' << stats.policy.coroutine_switches
                   << ',' << stats.policy.state_rdma_operations << ',' << ((cc=="hierarchical" || cc=="rdma-hierarchical")?(policy.leaf_hierarchy?"leaf":policy.dag_hierarchy?"dag":policy.separator_hierarchy?"separator":"bucket"):"none")
                   << ',' << (policy.native_object_locks?1:0)
-                  << ',' << (policy.deneva_insert_behavior?"deneva":"strict") << ',' << (policy.deneva_insert_behavior?"deneva-early-release":"strict-2pl")
+                  << ',' << (policy.deneva_insert_behavior?"deneva":"strict") << ',' << (policy.griffin_ppl?"griffin-ppl":policy.bw_rescan?"bw-rescan":griffin_lists?"griffin-lu-lp":policy.deneva_insert_behavior?"deneva-early-release":"strict-2pl")
                   << ',' << stats.policy.deneva_early_inserts << ',' << stats.policy.deneva_early_unlocks
                   << ',' << stats.policy.deneva_split_aborts << ',' << stats.policy.deneva_partial_write_aborts
                   << ',' << (measured?(policy.use_coroutines?"coroutines":"threads"):"threads");
@@ -478,19 +515,19 @@ static int run(int argc, char** argv) {
             << ',' << stats.policy.deescalation_attempts << ',' << stats.policy.deescalations << ',' << stats.policy.deescalation_failures;
         const bool ycsb = config.kind == WorkloadKind::YcsbA || config.kind == WorkloadKind::YcsbB || is_ycsb_e(config.kind);
         std::cout << ',' << std::setprecision(17) << config.zipf_theta << ',' << config.key_count
-                  << ',' << (official_stream ? std::string{} : std::to_string(config.transaction_count))
+                  << ',' << (paper || official_stream ? std::string{} : std::to_string(config.transaction_count))
                   << ',' << config.transaction_count << ',' << workload_operations_per_transaction(config)
                   << ',' << config.range_length << ',' << config.seed << ',' << config.ycsb_unique_keys
-                  << ',' << (ycsb?WorkloadTrace::key_distribution(config):"not-applicable")
-                  << ',' << (official_ycsb_e(config.kind)?"sorted-key-count-limited":is_ycsb_e(config.kind)?"fixed-key-width-clipped":"not-applicable")
-                  << ',' << config.request_distribution << ',' << config.hotspot_data_fraction << ',' << config.hotspot_opn_fraction
-                  << ',' << (deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ',' << workload_key_scale(config) << ',' << index->size()
-                  << ',' << (official_stream ? "generated-stream" : "finite-trace") << ',' << stats.late_commits << ',' << stats.late_aborts;
+                  << ',' << (paper?"uniform-40bit":ycsb?WorkloadTrace::key_distribution(config):"not-applicable")
+                  << ',' << (policy.griffin_paper=="ppl-heavy"?"one-64th-space":paper?"quarter-space-limit-100":official_ycsb_e(config.kind)?"sorted-key-count-limited":is_ycsb_e(config.kind)?"fixed-key-width-clipped":"not-applicable")
+                  << ',' << (paper?"uniform":config.request_distribution) << ',' << config.hotspot_data_fraction << ',' << config.hotspot_opn_fraction
+                  << ',' << (paper?"uniform-40bit":deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ',' << workload_key_scale(config) << ',' << index->size()
+                  << ',' << (paper?"griffin-paper-stream":official_stream ? "generated-stream" : "finite-trace") << ',' << stats.late_commits << ',' << stats.late_aborts;
         std::cout << ',' << rdma_diag.slots_per_shard;
         for(std::size_t shard=0;shard<kRemoteLockShards;++shard)
             std::cout << ',' << rdma_diag.slot_peaks[shard] << ',' << rdma_diag.capacity_required[shard];
         std::cout << ',' << stats.policy.index_pending_aborts;
-        std::cout << ',' << (index_name=="griffin"?griffin_queue:0) << ',' << (index_name=="griffin"?griffin_sync_limit:0)
+        std::cout << ",0,0"
                   << ',' << griffin_diag.queue_batches << ',' << griffin_diag.queue_peak_batches
                   << ',' << griffin_diag.pending_keys << ',' << griffin_diag.pending_peak_keys
                   << ',' << griffin_diag.committed_batches << ',' << griffin_diag.membership_batches
@@ -509,9 +546,9 @@ static int run(int argc, char** argv) {
                   << ',' << rolex_diag.model_corrected_pages << ',' << rolex_diag.model_fallbacks << ',' << rolex_diag.arena_bytes
                   << ',' << rolex_diag.build_ns << ',' << rolex_diag.mapping;
         const bool citron_run=cc=="citron" || cc=="rdma-citron";
-        std::cout << ',' << (citron_run?(extra.citron_tree_height?extra.citron_tree_height:derive_citron_tree_height(trace.max_key())):0)
+        std::cout << ',' << citron_height << ',' << citron_final_height << ',' << (citron_final_height-citron_height) << ',' << citron_key_shift
                   << ',' << (citron_run?extra.citron_k:0) << ',' << (citron_run?extra.citron_m:0)
-                  << ',' << (citron_run?extra.citron_wait_us:0) << ',' << (citron_run?"exclusive-range-S-as-X":"none")
+                  << ',' << (citron_run?extra.citron_wait_us:0) << ',' << (citron_stream?"local-stream-u63-exclusive-S-as-X":citron_run?"exclusive-range-S-as-X":"none")
                   << ',' << (index_name=="rolex"?extra.rolex_epsilon:0) << ',' << (index_name=="rolex"?extra.rolex_segment_keys:0)
                   << ',' << (index_name=="rolex"?extra.rolex_arena_leaves:0) << ',' << (index_name=="rolex"?extra.rolex_hugepages:0);
         std::cout << ',' << (cc=="precision-lock"?(compact_precision?"compact":"generic"):"not-applicable")
@@ -549,6 +586,8 @@ static int run(int argc, char** argv) {
         std::cout << ',' << ((compact_record || compact_key || compact_exact || compact_precision || compact_hierarchy || compact_leaf)?policy.retry_backoff:"not-applicable")
                   << ',' << stats.policy.retry_backoff_count << ',' << stats.policy.retry_backoff_ns
                   << ',' << stats.policy.committed_read_only << ',' << stats.policy.committed_with_writes;
+        if(paper)std::cout<<','<<stats.policy.paper_insert_c<<','<<stats.policy.paper_insert_r
+                          <<','<<stats.policy.paper_scan_c<<','<<stats.policy.paper_scan_r;
         std::cout << '\n';
     } else {
         if(cc=="hierarchical")std::cout<<"hierarchy_lock_table="<<(compact_leaf?"compact-leaf":compact_hierarchy?"compact":"generic")
@@ -580,7 +619,7 @@ static int run(int argc, char** argv) {
             <<",griffin_sync_lag_p99_ns="<<griffin_diag.sync_lag.p99_ns<<"\n";
         std::cout << "index_sync_pending_aborts=" << stats.policy.index_pending_aborts << "\n";
         if (cc == "citron" || cc == "rdma-citron")
-            std::cout << "citron_lock_calls=" << citron_diag.lock_calls
+            std::cout << "citron_path=" << (citron_stream?"local-stream-u63-exclusive-S-as-X":"legacy") << ",citron_tree_height=" << citron_height << ",citron_final_height=" << citron_final_height << ",citron_key_shift=" << citron_key_shift << ",citron_lock_calls=" << citron_diag.lock_calls
                       << ",citron_grants=" << citron_diag.lock_grants
                       << ",citron_aborts=" << citron_diag.lock_aborts
                       << ",citron_errors=" << citron_diag.lock_errors
@@ -600,16 +639,16 @@ static int run(int argc, char** argv) {
                   << ",data_rdma_operations=" << data_ops << ",data_read_bytes=" << data_reads
                   << ",data_write_bytes=" << data_writes << ",data_latch_wait_ns=" << data_wait
                   << ",hierarchy_behavior=" << (policy.deneva_insert_behavior?"deneva":"strict")
-                  << ",isolation_semantics=" << (policy.deneva_insert_behavior?"deneva-early-release":"strict-2pl") << "\n";
-        std::cout << "workload=" << WorkloadTrace::name(config.kind)
-                  << ",request_distribution=" << WorkloadTrace::key_distribution(config)
+                  << ",isolation_semantics=" << (policy.griffin_ppl?"griffin-ppl":policy.bw_rescan?"bw-rescan":griffin_lists?"griffin-lu-lp":policy.deneva_insert_behavior?"deneva-early-release":"strict-2pl") << "\n";
+        std::cout << "workload=" << workload_label
+                  << ",request_distribution=" << (paper?"uniform":WorkloadTrace::key_distribution(config))
                   << ",hotspot_data_fraction=" << config.hotspot_data_fraction << ",hotspot_opn_fraction=" << config.hotspot_opn_fraction
                   << ",zipf_theta=" << std::setprecision(17) << config.zipf_theta
-                  << ",keys=" << config.key_count << ",trace_txns=" << config.transaction_count
-                  << ",ycsb_insert_behavior=" << (deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ",key_scale=" << workload_key_scale(config) << ",index_entries_final=" << index->size()
+                  << ",keys=" << config.key_count << ",trace_txns=" << (paper?0:config.transaction_count)
+                  << ",ycsb_insert_behavior=" << (paper?"uniform-40bit":deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ",key_scale=" << workload_key_scale(config) << ",index_entries_final=" << index->size()
                   << ",ops_per_txn=" << workload_operations_per_transaction(config) << ",range=" << config.range_length
                   << ",seed=" << config.seed << ",ycsb_unique_keys=" << config.ycsb_unique_keys
-                  << ",index=" << index_name << ",cc=" << cc
+                  << ",index=" << index_name << ",cc=" << cc_label
                   << ",threads=" << config.threads
                   << ",transactions=" << stats.transactions
                   << ",committed=" << stats.committed

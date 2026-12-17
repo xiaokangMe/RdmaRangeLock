@@ -117,6 +117,7 @@ struct Index::Impl {
     std::shared_mutex tree_latch;
     std::atomic<txnid_t> next_txn{1};
     std::atomic<std::size_t> records{0};
+    std::atomic<std::uint64_t> parent_s{0}, parent_x{0};
     std::atomic<std::uint64_t> s_acquires{0}, x_acquires{0}, leaf_conflicts{0};
     std::atomic<std::uint64_t> key_acquires{0}, key_conflicts{0}, key_waits{0}, wounds{0};
     std::atomic<std::uint64_t> row_s_acquires{0}, row_x_acquires{0}, row_conflicts{0};
@@ -133,6 +134,8 @@ struct Index::Impl {
         : order(o), isolation(iso), policy(p), granularity(g), wait_timeout(t),
           lock_arena(new RidLock[kLockArena]) {
         if (o < 4) throw std::invalid_argument("leaf-range KVL order >= 4 required");
+        if (middle() && iso != Isolation::Strict2PL)
+            throw std::invalid_argument("Deneva Middle requires strict 2PL");
         root = make_page(true);
     }
 
@@ -204,7 +207,21 @@ struct Index::Impl {
           tree_latch_wait_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-wb).count()),std::memory_order_relaxed); }
     }
 
-    Status lock_leaf(Page* page, bool write) {
+    bool middle() const {
+        return granularity == Granularity::Middle;
+    }
+
+    // Parent splits reparent children without latching every child. Writers
+    // of the topology are serialized by tree_latch. Readers holding only
+    // the leaf latch use acquire/release on the actual parent link.
+    static void attach(Page* child, Page* parent) {
+        __atomic_store_n(&child->parent, parent, __ATOMIC_RELEASE);
+    }
+    static Page* parent_of(Page* child) {
+        return __atomic_load_n(&child->parent, __ATOMIC_ACQUIRE);
+    }
+
+    Status lock_leaf(Page* page, bool write, bool parent = false) {
         ScopeNs lock_timer(lock_ns);
         if (write) {
             std::uint64_t expected = 0;
@@ -212,7 +229,7 @@ struct Index::Impl {
                 ++leaf_conflicts;
                 return Status::Conflict;
             }
-            ++x_acquires;
+            ++(parent ? parent_x : x_acquires);
         } else {
             // Atomic S add only while no X bit is present. fetch_add followed
             // by a check races with an X release store(0) and can lose the S
@@ -228,7 +245,7 @@ struct Index::Impl {
                         std::memory_order_acquire))
                     break;
             }
-            ++s_acquires;
+            ++(parent ? parent_s : s_acquires);
         }
         const auto live = ++held_locks;
         auto peak = peak_locks.load(std::memory_order_relaxed);
@@ -264,22 +281,23 @@ struct Index::Impl {
 
     // Strict2PL leaf ownership: one S/X per leaf, held until commit. A write
     // after a scan upgrades S to X only when no other reader remains.
-    Status acquire_leaf(State& tx, Page* page, bool write) {
+    Status acquire_leaf(State& tx, Page* page, bool write, bool parent = false) {
+        if (!tx.held_leaves.empty() && tx.held_leaves.back().page == page &&
+            (!write || tx.held_leaves.back().exclusive)) return Status::Ok;
         for (auto& held : tx.held_leaves) {
             if (held.page != page) continue;
             if (held.exclusive || !write) return Status::Ok;
-            page->intent_lock.fetch_sub(kLeafS, std::memory_order_acq_rel);
-            std::uint64_t expected = 0;
+            // Upgrade without opening a window in which another writer can enter.
+            std::uint64_t expected = kLeafS;
             if (page->intent_lock.compare_exchange_strong(expected, kLeafX)) {
                 held.exclusive = true;
-                ++x_acquires;
+                ++(parent ? parent_x : x_acquires);
                 return Status::Ok;
             }
-            page->intent_lock.fetch_add(kLeafS, std::memory_order_acq_rel);
             ++leaf_conflicts;
             return Status::Conflict;
         }
-        const auto status = lock_leaf(page, write);
+        const auto status = lock_leaf(page, write, parent);
         if (status == Status::Ok) tx.held_leaves.push_back({page, write});
         return status;
     }
@@ -291,6 +309,19 @@ struct Index::Impl {
     }
 
     Status lock_tx(State& tx, Page* page, bool write) {
+        if (granularity == Granularity::Middle) {
+            Page* parent = parent_of(page);
+            if (!parent) return acquire_leaf(tx, page, write); // root is still a leaf
+            const auto rc = acquire_leaf(tx, parent, write, true);
+            if (rc != Status::Ok) return rc;
+            // A split might have finished between reading the pointer and CAS.
+            // Once this parent is locked, a new split needs its conflicting X.
+            if (parent_of(page) != parent) {
+                ++leaf_conflicts;
+                return Status::Conflict;
+            }
+            return Status::Ok;
+        }
         if (isolation == Isolation::Strict2PL) return acquire_leaf(tx, page, write);
         return lock_leaf(page, write);
     }
@@ -572,6 +603,13 @@ struct Index::Impl {
         }
     }
 
+    // Called before publishing a newly created lock resource. All children
+    // moved by a split stay under the splitting transaction's X protection.
+    void protect_new(State& tx, Page* page) {
+        if (acquire_leaf(tx, page, true, true) != Status::Ok)
+            throw std::logic_error("unpublished Deneva page already locked");
+    }
+
     void split(State& tx, Hold& leaf) {
         std::unique_lock<std::shared_mutex> tree(tree_latch, std::try_to_lock);
         if (!tree.owns_lock()) {
@@ -596,7 +634,7 @@ struct Index::Impl {
         affected.push_back(page);
         Page* right = make_page(true);
         right->sm = true;
-        right->parent = page->parent;
+        attach(right, page->parent);
         const auto original_next = page->next;
         Entry separator = split_leaf_records(page, right);
         note_write(tx, page);
@@ -622,7 +660,7 @@ struct Index::Impl {
             const auto slot = child - parent->children.begin();
             parent->keys.insert(parent->keys.begin() + slot, separator);
             parent->children.insert(child + 1, right);
-            right->parent = parent;
+            attach(right, parent);
             if (parent->keys.size() < order) {
                 held.release();
                 break;
@@ -633,12 +671,14 @@ struct Index::Impl {
             }
             Page* new_right = make_page(false);
             new_right->sm = true;
-            new_right->parent = parent->parent;
+            attach(new_right, parent->parent);
             const auto mid = parent->keys.size() / 2;
             separator = parent->keys[mid];
             new_right->keys.assign(parent->keys.begin() + mid + 1, parent->keys.end());
             new_right->children.assign(parent->children.begin() + mid + 1, parent->children.end());
-            for (auto* child_page : new_right->children) child_page->parent = new_right;
+            if (granularity == Granularity::Middle && new_right->children.front()->leaf)
+                protect_new(tx, new_right);
+            for (auto* child_page : new_right->children) attach(child_page, new_right);
             parent->keys.resize(mid);
             parent->children.resize(mid + 1);
             affected.push_back(new_right);
@@ -664,14 +704,13 @@ struct Index::Impl {
         copied->keys = page->keys;
         copied->clusters = page->clusters;
         copied->children = page->children;
-        copied->parent = root;
+        attach(copied, root);
         copied->sm = true;
         copied->version = page->version.load(std::memory_order_acquire) + 1;
         copied->prev = was_leaf ? nullptr : page->prev;
         copied->next = was_leaf ? nullptr : page->next;
-        for (auto* child : copied->children) child->parent = copied;
         Page* right = make_page(was_leaf);
-        right->parent = root;
+        attach(right, root);
         right->sm = true;
         Entry separator;
         Page* old_next = copied->next;
@@ -688,7 +727,12 @@ struct Index::Impl {
             right->children.assign(copied->children.begin() + middle + 1, copied->children.end());
             copied->keys.resize(middle);
             copied->children.resize(middle + 1);
-            for (auto* child : right->children) child->parent = right;
+            if (granularity == Granularity::Middle && copied->children.front()->leaf) {
+                protect_new(tx, copied);
+                protect_new(tx, right);
+            }
+            for (auto* child : copied->children) attach(child, copied);
+            for (auto* child : right->children) attach(child, right);
         }
         right->next = old_next;
         if (right->next) {
@@ -755,7 +799,7 @@ struct Index::Impl {
                         root->keys = std::move(child->keys);
                         root->clusters = std::move(child->clusters);
                         root->children = std::move(child->children);
-                        for (auto* grandchild : root->children) grandchild->parent = root;
+                        for (auto* grandchild : root->children) attach(grandchild, root);
                         if (root->leaf) {
                             root->prev = nullptr;
                             root->next = nullptr;
@@ -781,6 +825,10 @@ struct Index::Impl {
             Hold first = search(entry, true);
             Page* leaf = first.page;
             if (leaf_size(leaf) >= order - 1) {
+                if (middle()) {
+                    const auto rc = lock_tx(tx, leaf, true);
+                    if (rc != Status::Ok) return rc;
+                }
                 split(tx, first);
                 continue;
             }
@@ -1253,6 +1301,8 @@ Metrics Index::metrics() const {
     m.lock_ns = impl_->lock_ns.load(std::memory_order_relaxed);
     m.release_ns = impl_->release_ns.load(std::memory_order_relaxed);
     m.tree_latch_wait_ns = impl_->tree_latch_wait_ns.load(std::memory_order_relaxed);
+    m.parent_s_acquires = impl_->parent_s.load(std::memory_order_relaxed);
+    m.parent_x_acquires = impl_->parent_x.load(std::memory_order_relaxed);
     m.leaf_s_acquires = impl_->s_acquires.load(std::memory_order_relaxed);
     m.leaf_x_acquires = impl_->x_acquires.load(std::memory_order_relaxed);
     m.leaf_conflicts = impl_->leaf_conflicts.load(std::memory_order_relaxed);

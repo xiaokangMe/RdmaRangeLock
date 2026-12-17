@@ -14,6 +14,10 @@ build-rolex-native/rrl_workload_runner --index rolex-upstream --cc none --worklo
 
 只编译，未运行上述实验。src/storage/index/rolex_upstream.cpp 使用官方 PLR、子模型、64 槽叶、LT/SLT、插入分裂及范围遍历。使用共享生成器的半开范围，按键和值返回，初始化在测量前完成。修改了单模型定位、预测边界、分配计数同步与叶区元数据空间。为避免上游本地扫描与插入发生数据竞争，增加子模型读写保护，每次只保护一个模型，不提供跨模型快照或事务级防幻读。本地桥恢复官方 TableEntry 和固定 128 项 SLT，满后可能拒绝插入。CirQ 只在双机路径启用。默认预留至少 262144 个叶，超过物理池上限可能触发上游断言。
 
+### 2026-12-16 本地读槽优化
+
+本地 rolex-upstream 用 SegmentSlots 替换适配层每子模型的 shared_mutex。每个读线程发布当前子模型号并复核写标志，退出时清空。前 64 槽连续存放且各自按 64 字节对齐，额外线程使用溢出链，槽在索引析构时释放。写入先 CAS 关闭该模型的读入口，再检查所有已登记槽，等待同模型读者退出。每线程一次只访问一个模型，禁止嵌套使用读槽。写入检查成本随已登记读线程数增长，同模型写仍串行。该机制只保护本地索引访问，不提供事务级防幻读。未做吞吐或并发验证。
+
 ## 远端边界
 
 benchs/Rolex/rolex.cc 直接调用内存端方法。rolex_client.hpp 的 remote_scan 走 RPC，默认客户端循环未调用，rolex_server.hpp 的扫描回调没有返回结果向量。remote_requests.hpp 中单叶操作包含演示数据。论文第 8 页批量单边读取、LT 锁位 CAS 和加锁后重新读取、跨机模型维护均未在本次本地入口实现。旧 rolex-rdma 的 read_dir 逐项读取全目录，不能用作论文基线。

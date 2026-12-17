@@ -18,15 +18,18 @@ from pathlib import Path
 import subprocess
 
 LOCAL_PROTOCOLS = (
+    "citron",
     "lomet-krl",
     "graefe-modes",
     "precision-lock",
     "griffin",
+    "griffin-ppl",
 )
 ADAPTER_PROTOCOLS = (
     "aries-kvl",
     "deneva-single-range-lock",
     "deneva-double-range-lock",
+    "deneva-middle-range-lock",
 )
 WAIT_POLICIES = ("no-wait", "wait-die", "wound-wait")
 WORKLOADS = ("ycsb-a", "ycsb-e", "ycsb-e-skew")
@@ -104,9 +107,9 @@ def csv_row(output: str) -> dict[str, str]:
         algorithm = str(result.get("algorithm", "adapter"))
         protocol = "aries-kvl" if algorithm == "aries-kvl-paper" else algorithm
         lock_acquires = metrics.get("lock_requests", 0)
-        if protocol == "leaf-range-kvl":
+        if protocol == "leaf-range-kvl" or protocol.startswith("deneva-"):
             lock_acquires = sum(metrics.get(key, 0) for key in
-                                ("leaf_s_acquires", "leaf_x_acquires", "key_acquires"))
+                                ("leaf_s_acquires", "leaf_x_acquires", "parent_s_acquires", "parent_x_acquires", "key_acquires"))
         scans = int(measurement.get("committed_scans", 0))
         inserts = int(measurement.get("committed_inserts", 0))
         rows = int(measurement.get("committed_scan_rows", 0))
@@ -131,6 +134,9 @@ def csv_row(output: str) -> dict[str, str]:
             "rows_scanned": str(rows),
             "rows_rechecked": "0",
             "lock_acquires": str(lock_acquires),
+            **{key: str(metrics.get(key, "")) for key in (
+                "leaf_s_acquires", "leaf_x_acquires", "parent_s_acquires", "parent_x_acquires",
+                "key_acquires", "row_s_acquires", "row_x_acquires", "leaf_conflicts")},
             "lock_conflicts": str(measurement.get("conflicts", 0) + measurement.get("deadlocks", 0) + measurement.get("timeouts", 0)),
             "elapsed_ns": str(window_ns),
             "throughput_committed_txn_s": str(measurement["tps"]),
@@ -179,7 +185,11 @@ def cases(args: argparse.Namespace):
             for range_length in ranges:
                 for protocol in args.protocols:
                     widths = args.buckets if protocol == "hierarchical" else (args.default_bucket,)
-                    protocol_policies = ("protocol-default",) if protocol in ("none", "citron") else policies
+                    protocol_policies = ("protocol-default",) if protocol == "none" else policies
+                    if protocol == "citron":
+                        if workload != "ycsb-e" or "no-wait" not in policies:
+                            raise SystemExit("Citron requires YCSB-E and no-wait")
+                        protocol_policies = ("no-wait",)
                     for leaf in (args.leaf_keys or [None]):
                         order = leaf + 1 if leaf is not None else args.order
                         for bucket, wait_policy, placement, scan in itertools.product(
@@ -212,6 +222,10 @@ def main() -> int:
     defaults = load_matrix_config(config_file)
     named_fast_locks = bool(defaults.get("named_fast_locks", True))
     index_name = str(defaults.get("index", "v2"))
+    import os
+    fraction_scan = defaults.get("scan_space_divisor") == 64
+    runner_env = dict(os.environ, RRL_YCSBE_SCAN_1_64="1" if fraction_scan else "0")
+    index_by_protocol = defaults.get("index_by_protocol", {})
     def resolve_path(value):
         if value is None:
             return None
@@ -284,6 +298,10 @@ def main() -> int:
         raise SystemExit("sizes and budgets must be positive")
     if any(value < 1 for value in args.leaf_keys):
         raise SystemExit("leaf keys must be positive")
+    if "deneva-middle-range-lock" in args.protocols and args.workloads != ["ycsb-e"]:
+        raise SystemExit("Deneva Middle requires YCSB-E")
+    if "deneva_middle_granularities" in defaults:
+        raise SystemExit("Remove deneva_middle_granularities. Use Single for leaf locks or Middle for parent locks.")
     if args.protocols == [] or args.workloads == []:
         raise SystemExit("protocols and workloads must not be empty")
 
@@ -307,6 +325,10 @@ def main() -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     resolved = {
         "index": index_name,
+        "index_by_protocol": index_by_protocol,
+        "scan_space_divisor": 64 if fraction_scan else None,
+        "insert_placements": args.insert_placements,
+        "max_attempts": args.max_attempts,
         "keys": args.keys,
         "transactions": args.txns,
         "operations": args.ops,
@@ -334,6 +356,9 @@ def main() -> int:
         "request_distribution": args.request_distribution,
         "case_count": len(plan),
     }
+    if "citron" in args.protocols:
+        resolved["citron"] = {name: defaults.get(name, fallback) for name, fallback in (
+            ("citron_tree_height", 11), ("citron_k", 2), ("citron_m", 4), ("citron_wait_us", 15))}
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     campaign_path = log_dir / "campaign.json"
     campaign = {
@@ -376,7 +401,7 @@ def main() -> int:
             print(f"{number}/{len(plan)} skipped-existing", flush=True)
             continue
         command = [
-            str(binary), "--index", index_name, "--cc", case["cc"], "--workload", case["workload"],
+            str(binary), "--index", index_by_protocol.get(case["cc"], index_name), "--cc", case["cc"], "--workload", case["workload"],
             "--keys", str(args.keys), "--txns", str(args.txns), "--ops", str(args.ops),
             "--ycsb-unique-keys", str(args.ycsb_unique_keys), "--range", str(case["range"]),
             "--threads", str(threads), "--seed", str(args.seed), "--zipf", str(case["zipf"]),
@@ -387,6 +412,11 @@ def main() -> int:
             "--duration", str(args.duration), "--warmup", str(args.warmup), "--format", "csv",
             "--execution-mode", "threads", "--coroutines", "1",
         ]
+        if case["cc"] == "citron":
+            command += ["--citron-tree-height", str(defaults.get("citron_tree_height", 11)),
+                        "--citron-wait-us", str(defaults.get("citron_wait_us", 15)),
+                        "--citron-k", str(defaults.get("citron_k", 2)),
+                        "--citron-m", str(defaults.get("citron_m", 4))]
         if case["cc"] != "none":
             command += ["--wait-policy", case["wait_policy"], "--max-attempts", str(args.max_attempts),
                         "--wait-timeout-ms", str(args.wait_timeout_ms), "--lock-budget", str(args.lock_budget)]
@@ -409,8 +439,13 @@ def main() -> int:
         label = (f"{number:04d}-{case['workload']}-{case['cc']}-{case['profile']}{leaf_label}"
                  f"-t{threads}-b{case['bucket']}-{case['wait_policy']}{placement_label}{scan_label}")
         try:
-            completed = subprocess.run(command, cwd=root, text=True, capture_output=True, check=True)
+            completed = subprocess.run(command, cwd=root, env=runner_env, text=True, capture_output=True, check=True)
             row = csv_row(completed.stdout)
+            if fraction_scan:
+                row["trace_scan_semantics"]="uniform-width-1-to-2^57-clipped-at-2^63"
+                row["trace_range_length"]=""
+                row["scan_space_divisor"]="64"
+                row["max_attempts"]="1" if args.max_attempts==1 else str(args.max_attempts)
         except subprocess.CalledProcessError as error:
             stdout = error.stdout or ""
             stderr = error.stderr or ""

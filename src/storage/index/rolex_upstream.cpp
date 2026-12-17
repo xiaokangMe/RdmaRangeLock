@@ -2,7 +2,8 @@
 #include "storage/index/rdma_btree.h"
 #include <climits>
 #include <stdexcept>
-#include <shared_mutex>
+#include <atomic>
+#include <thread>
 #include "rlib/core/nicinfo.hh"
 #include "rlib/core/rctrl.hh"
 #include "rolex/huge_region.hh"
@@ -45,10 +46,103 @@ struct Output {
     }
 };
 
+// Local structural protection only. A reader visits one segment at a time.
+// Slots are registered once per worker and live until the index is destroyed.
+class SegmentSlots {
+    struct alignas(64) Reader {
+        std::atomic<size_t> segment{SIZE_MAX};
+        Reader* next = nullptr;
+    };
+    struct alignas(64) Writer { std::atomic<bool> active{false}; };
+    std::unique_ptr<Writer[]> writers;
+    static constexpr size_t capacity = 64;
+    Reader readers[capacity];
+    alignas(64) std::atomic<size_t> registered{0};
+    std::atomic<Reader*> overflow{nullptr};
+    inline static std::atomic<uint64_t> next_id{1};
+    const uint64_t id = next_id.fetch_add(1, std::memory_order_relaxed);
+
+    Reader& local() {
+        // An index can be reconstructed at the same address between runs.
+        thread_local uint64_t cached_id = 0;
+        thread_local Reader* cached = nullptr;
+        if (cached_id != id) {
+            const auto n = registered.fetch_add(1);
+            if (n < capacity) {
+                cached = &readers[n];
+            } else {
+                // Additional workers (e.g. a separate validation thread).
+                auto* slot = new Reader;
+                slot->next = overflow.load();
+                while (!overflow.compare_exchange_weak(slot->next, slot)) {}
+                cached = slot;
+            }
+            cached_id = id;
+        }
+        return *cached;
+    }
+    static void pause(unsigned& spins) {
+        if (++spins >= 128) {
+            spins = 0;
+            std::this_thread::yield();
+        }
+#if defined(__x86_64__) || defined(__i386__)
+        else __builtin_ia32_pause();
+#endif
+    }
+public:
+    void init(size_t n) { writers.reset(new Writer[n]); }
+    ~SegmentSlots() {
+        auto* r = overflow.load();
+        while (r) {
+            auto* next = r->next;
+            delete r;
+            r = next;
+        }
+    }
+
+    // SC publication and recheck pair with the writer CAS and slot scan.
+    // A concurrent registration missed by a writer sees the closed gate.
+    struct Read {
+        Reader& slot;
+        Read(SegmentSlots& slots, size_t i) : slot(slots.local()) {
+            auto& gate = slots.writers[i].active;
+            unsigned spins = 0;
+            for (;;) {
+                while (gate.load(std::memory_order_relaxed)) pause(spins);
+                slot.segment.store(i);
+                if (!gate.load()) return;
+                slot.segment.store(SIZE_MAX, std::memory_order_release);
+            }
+        }
+        Read(const Read&) = delete;
+        ~Read() { slot.segment.store(SIZE_MAX, std::memory_order_release); }
+    };
+    struct Write {
+        std::atomic<bool>& gate;
+        Write(SegmentSlots& slots, size_t i) : gate(slots.writers[i].active) {
+            unsigned spins = 0;
+            for (;;) {
+                while (gate.load(std::memory_order_relaxed)) pause(spins);
+                bool expected = false;
+                if (gate.compare_exchange_weak(expected, true)) break;
+            }
+            const auto n = slots.registered.load();
+            for (size_t j = 0; j < n && j < capacity; ++j)
+                while (slots.readers[j].segment.load() == i) pause(spins);
+            if (n > capacity)
+                for (auto* r = slots.overflow.load(); r; r = r->next)
+                    while (r->segment.load() == i) pause(spins);
+        }
+        Write(const Write&) = delete;
+        ~Write() { gate.store(false, std::memory_order_release); }
+    };
+};
+
 class NativeIndex final : public BTreeIndex {
     LocalMemory memory;
     std::unique_ptr<Native> tree;
-    std::unique_ptr<std::shared_mutex[]> guards;
+    mutable SegmentSlots slots;
     std::atomic<size_t> live{0};
 public:
     NativeIndex(const TreeSeed& seed, size_t capacity):memory(capacity) {
@@ -61,7 +155,7 @@ public:
             values.push_back(v);
         }
         tree = std::make_unique<Native>(&memory,keys,values);
-        guards.reset(new std::shared_mutex[tree->segments()]);
+        slots.init(tree->segments());
         live = keys.size();
     }
     bool preloaded() const override { return true; }
@@ -70,7 +164,7 @@ public:
     RC erase(idx_key_t) override { return ERROR; }
     RC insert(idx_key_t key, void* value) override {
         if (!value || key==UINT64_MAX) return ERROR;
-        std::unique_lock<std::shared_mutex> lock(guards[tree->segment(key)]);
+        SegmentSlots::Write guard(slots, tree->segment(key));
         const auto v = *static_cast<uint64_t*>(value);
         uint64_t old;
         if (tree->search(key,old)) return tree->update(key,v) ? RCOK : ERROR;
@@ -80,7 +174,7 @@ public:
     }
     bool lookup(idx_key_t key, void*& out) const override {
         thread_local uint64_t value;
-        std::shared_lock<std::shared_mutex> lock(guards[tree->segment(key)]);
+        SegmentSlots::Read guard(slots, tree->segment(key));
         const bool found = key!=UINT64_MAX && tree->search(key,value);
         out = found ? &value : nullptr;
         return found;
@@ -97,7 +191,7 @@ public:
         const auto first = tree->segment(start);
         const auto last = r.has_end ? tree->segment(r.EndKey) : tree->segments()-1;
         for (auto i=first; i<=last && !output.done; ++i) {
-            std::shared_lock<std::shared_mutex> lock(guards[i]);
+            SegmentSlots::Read guard(slots, i);
             tree->scan_segment(i, i==first ? start : 0, INT_MAX, output);
         }
         for (size_t i=0;i<rows.size();++i) rows[i].value=&values[i];

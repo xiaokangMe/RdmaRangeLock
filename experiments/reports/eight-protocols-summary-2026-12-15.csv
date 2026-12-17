@@ -1,0 +1,9 @@
+group,protocol,index,key_lock_table,tps_1t_theta0,tps_6t_theta0,tps_16t_theta0,tps_32t_theta0,tps_64t_theta0,peak_tps,peak_threads,peak_theta,tps_32t_theta09,tps_32t_theta11,tps_32t_theta13,retention_32t_1p3_over_0,collapse_theta_32t,logical_rollback_rate
+A,aries-kvl,v2,stream-slots,60,205,242,232,253,253,64,0.0,247,50,29,12.7%,1.1,NA
+A,lomet-krl,v2,stream-slots,63,230,349,365,102,366,32,0.5,141,52,30,8.3%,0.9,NA
+A,graefe-modes,v2,stream-slots,63,218,343,365,100,365,32,0.0,147,51,29,8.0%,0.9,NA
+A,precision-lock,v2,not-applicable,72,124,55,40,20,178,6,0.7,41,42,31,77.0%,none,NA
+B,deneva-single,v2,n/a,64,268,412,152,108,412,16,0.0,135,52,30,20.1%,1.1,NA
+B,deneva-double,v2,n/a,39,132,187,192,203,206,64,0.1,193,52,31,15.9%,1.1,NA
+C,griffin,griffin,n/a,51,200,353,343,118,353,16,0.0,146,51,30,8.8%,0.9,NA
+C,griffin-ppl,griffin,n/a,52,216,379,338,146,385,16,0.1,189,53,30,8.9%,1.1,NA

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <cstdlib>
 #include <stdexcept>
 #include <atomic>
 #include <mutex>
@@ -122,6 +123,22 @@ void generate_official_ycsb_e(
         // ScrambledZipfianGenerator hashes the rank once, then buildKeyName
         // hashes that generated key again because workloade uses insertorder=hashed.
         operation.key = ycsb_string_order_key(ycsb_hash_key(logical_start));
+
+        // Optional experimental profile. The decimal-string rank domain is
+        // [0, 2^63). Draw width independently from the Zipfian start.
+        static const bool fraction_scan=[]{
+            const char* v=std::getenv("RRL_YCSBE_SCAN_1_64");
+            return v && std::string(v)=="1";
+        }();
+        if(fraction_scan){
+            constexpr idx_key_t space=idx_key_t{1}<<63;
+            const auto width=std::uniform_int_distribution<idx_key_t>(1,space/64)(random);
+            operation.end_key=std::min(space,operation.key+width);
+            operation.kind=OperationKind::RangeRead;
+            max_key=std::max(max_key,static_cast<std::size_t>(operation.end_key));
+            transaction.operations.push_back(operation);
+            return;
+        }
 
         auto base = std::lower_bound(initial_physical_keys.begin(),
                                      initial_physical_keys.end(), operation.key);

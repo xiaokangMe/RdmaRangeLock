@@ -240,7 +240,7 @@ void stats_json(const Stats& s) {
 int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
                                        const rrl::WorkloadConfig& workload,
                                        const rrl::PolicyRunConfig& policy,
-                                       std::size_t order, bool double_range, rrl::OfficialYcsbEStream* stream) try {
+                                       std::size_t order, bool double_range, rrl::OfficialYcsbEStream* stream, bool middle) try {
     Config c;
     c.keys = workload.key_count;
     c.trace_txns = workload.transaction_count;
@@ -267,6 +267,7 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
         policy.wait_policy == rrl::WaitPolicy::WoundWait ? leaf::WaitPolicy::WoundWait : leaf::WaitPolicy::NoWait;
     leaf::Index index(c.order, isolation, wait_policy,
                       std::chrono::milliseconds(c.wait_timeout_ms),
+                      middle ? leaf::Granularity::Middle :
                       double_range ? leaf::Granularity::Double
                                    : leaf::Granularity::Single);
     const auto load_start = Clock::now();
@@ -295,7 +296,7 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     if (!index.validate() || final_size != warm_size + measure.inserts + measure.late_inserts ||
         after.live_leaf_locks != 0)
         throw std::runtime_error("measurement validation/accounting failed");
-    const char* algorithm = double_range ? "deneva-double-range-lock"
+    const char* algorithm = middle ? "deneva-middle-range-lock" : double_range ? "deneva-double-range-lock"
                                          : "deneva-single-range-lock";
     std::cout << std::setprecision(12)
               << "{\"algorithm\":\"" << algorithm << "\",\"isolation\":\"strict-2pl\""
@@ -314,6 +315,8 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     stats_json(measure);
     std::cout << ",\"metrics\":{\"leaf_s_acquires\":"
               << after.leaf_s_acquires - before.leaf_s_acquires
+              << ",\"parent_s_acquires\":" << after.parent_s_acquires - before.parent_s_acquires
+              << ",\"parent_x_acquires\":" << after.parent_x_acquires - before.parent_x_acquires
               << ",\"leaf_x_acquires\":" << after.leaf_x_acquires - before.leaf_x_acquires
               << ",\"leaf_conflicts\":" << after.leaf_conflicts - before.leaf_conflicts
               << ",\"key_acquires\":" << after.key_acquires - before.key_acquires

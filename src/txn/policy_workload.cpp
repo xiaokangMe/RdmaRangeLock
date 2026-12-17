@@ -1,3 +1,4 @@
+#include "workload/griffin_paper.h"
 #include "txn/attempt_window.h"
 #include "concurrency_control/lock_manager/backend_lifecycle.h"
 #include "txn/workload.h"
@@ -45,8 +46,12 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
     // the TCP compatibility coordinator would keep stale wait-graph entries.
     if(cfg.protocol==PolicyProtocol::LometKrl && (!cfg.coordinator_host.empty() || cfg.txn_state_port))
         throw std::invalid_argument("Lomet instant locks require the local in-process coordinator");
-    if(dynamic_cast<BTreeGriffin*>(&index) && cfg.protocol!=PolicyProtocol::Griffin)
-        throw std::invalid_argument("Griffin hybrid index requires Griffin phantom and record protocol");
+    auto* griffin=dynamic_cast<BTreeGriffin*>(&index);
+    if(griffin && (cfg.wait_policy!=WaitPolicy::NoWait || !cfg.coordinator_host.empty() ||
+                   cfg.txn_state_port || cfg.deneva_insert_behavior))
+        throw std::invalid_argument("Griffin requires local no-wait execution");
+    if(griffin && cfg.protocol!=PolicyProtocol::Griffin)
+        throw std::invalid_argument("Griffin hybrid index requires Griffin protocol");
     const bool conversions=cfg.hierarchy_escalation_threshold || cfg.hierarchy_deescalate_after;
     auto* converter=dynamic_cast<ILockModeConversion*>(&physical);
     if(conversions && (cfg.protocol!=PolicyProtocol::Hierarchy || cfg.leaf_hierarchy || cfg.separator_hierarchy || cfg.dag_hierarchy ||
@@ -61,7 +66,19 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
             throw std::invalid_argument("DAG requires exact objects and local/native RDMA state");
     }
     std::unordered_map<idx_key_t,std::uint64_t> seed;
-    if(!index.preloaded() && !cfg.index_preloaded && !seed_index(index,trace,seed)){RunStats s;s.index_errors=1;return s;}
+    const bool paper=!cfg.griffin_paper.empty();
+    const bool ppl_study=cfg.griffin_paper=="ppl-heavy" || cfg.griffin_paper=="ppl-a";
+    const size_t paper_limit=cfg.griffin_paper=="ppl-heavy"?0:100;
+    static uint64_t paper_payload=1;
+    if(paper){
+        if(!griffin || cfg.max_attempts!=1)throw std::invalid_argument("invalid paper mode");
+        GriffinPaperStream keys(trace.config().seed,cfg.griffin_paper);
+        while(seed.size()<100000){
+            auto k=keys.key();
+            if(seed.emplace(k,1).second && index.insert(k,&paper_payload)!=RCOK)
+                throw std::runtime_error("paper seed failed");
+        }
+    }else if(!index.preloaded() && !cfg.index_preloaded && !seed_index(index,trace,seed)){RunStats s;s.index_errors=1;return s;}
     const auto total=trace.transactions().size();
     if(!total)return {};
     if(!cfg.coroutines || cfg.coroutines>4096 || worker_threads>4096/cfg.coroutines ||
@@ -87,7 +104,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         plans.push_back(cfg.dag_hierarchy?detail::dag_plan(t,workload_bucket_width(trace.config()),cfg.hierarchy_index_paths,cfg.hierarchy_read_path):
             detail::hierarchy_plan(t,workload_bucket_width(trace.config())));
     for(std::size_t w=0;w<count;++w) {
-        if(cfg.protocol==PolicyProtocol::None) {
+        if(griffin || cfg.protocol==PolicyProtocol::None) {
             clients.emplace_back(nullptr);
             native.emplace_back(nullptr);
             local_native.emplace_back(nullptr);
@@ -117,9 +134,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
     if(kvl && (!cfg.official_ycsb_e_stream || cfg.wait_policy!=WaitPolicy::NoWait ||
        !dynamic_cast<StreamKeyLocks*>(&physical) || !dynamic_cast<BTreeLatch*>(&index)))
         throw std::invalid_argument("KVL batch execution needs local v2 YCSB-E no-wait slots");
-    // The v2 tree retains value pointers. Stream requests are recycled after
+    // The v2 tree and Griffin hash retain value pointers. Stream requests are recycled after
     // complete(), so store published values in per-worker stable storage.
-    const bool retain_values=cfg.official_ycsb_e_stream && dynamic_cast<BTreeLatch*>(&index);
+    const bool retain_values=cfg.official_ycsb_e_stream && (dynamic_cast<BTreeLatch*>(&index) || dynamic_cast<BTreeGriffin*>(&index));
     std::vector<std::deque<std::uint64_t>> values(retain_values ? count : 0);
     const bool classic=kvl || cfg.protocol==PolicyProtocol::Gap || cfg.protocol==PolicyProtocol::NextKey ||
         cfg.protocol==PolicyProtocol::PriorKey || cfg.protocol==PolicyProtocol::LometKrl ||
@@ -174,15 +191,15 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         auto* nc=cfg.txn_state_port && cfg.protocol!=PolicyProtocol::None ? native[worker].get() : nullptr;
         auto* lc=!cfg.txn_state_port && cfg.coordinator_host.empty() && cfg.protocol!=PolicyProtocol::None ? local_native[worker].get() : nullptr;
         auto begin=[&](WaitPolicy policy,std::uint64_t age,std::uint64_t budget) {
-            if(cfg.protocol==PolicyProtocol::None)return PolicyReply{TxnResult::Ok,worker+1,0,worker+1};
+            if(griffin || cfg.protocol==PolicyProtocol::None)return PolicyReply{TxnResult::Ok,worker+1,0,worker+1};
             return nc ? nc->begin(policy,age,budget) : lc ? lc->begin(policy,age,budget) : clients[worker]->begin(policy,age,budget);
         };
         auto lock=[&](txnid_t id,LockMode mode,const KeyRangeEnt& r,LockKind kind) {
             return nc ? nc->acquire(id,mode,r,kind) : lc ? lc->acquire(id,mode,r,kind) : clients[worker]->acquire(id,mode,r,kind);
         };
         auto check=[&](txnid_t id){return nc ? nc->check(id) : lc ? lc->check(id) : clients[worker]->check(id);};
-        auto prepare=[&](txnid_t id){if(cfg.protocol==PolicyProtocol::None)return PolicyReply{TxnResult::Ok,id,0};return nc ? nc->prepare_commit(id) : lc ? lc->prepare_commit(id) : clients[worker]->prepare_commit(id);};
-        auto end=[&](txnid_t id){if(cfg.protocol==PolicyProtocol::None)return PolicyReply{TxnResult::Ok,id,0};return nc ? nc->end(id) : lc ? lc->end(id) : clients[worker]->end(id);};
+        auto prepare=[&](txnid_t id){if(griffin || cfg.protocol==PolicyProtocol::None)return PolicyReply{TxnResult::Ok,id,0};return nc ? nc->prepare_commit(id) : lc ? lc->prepare_commit(id) : clients[worker]->prepare_commit(id);};
+        auto end=[&](txnid_t id){if(griffin || cfg.protocol==PolicyProtocol::None)return PolicyReply{TxnResult::Ok,id,0};return nc ? nc->end(id) : lc ? lc->end(id) : clients[worker]->end(id);};
         auto arrive=[&](unsigned target) {
             {std::lock_guard<std::mutex> guard(start_mutex);++ready;start_cv.notify_all();}
             while(phase.load(std::memory_order_acquire)<target)cooperative_yield();
@@ -194,13 +211,15 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         if(auto* lifecycle=dynamic_cast<ILockBackendLifecycle*>(&physical))lifecycle->prepare_lock_thread(worker);
         arrived=true;arrive(1);
         std::size_t cursor=worker;
+        std::unique_ptr<GriffinPaperStream> stream;
+        if(paper)stream=std::make_unique<GriffinPaperStream>(trace.config().seed+worker+1,cfg.griffin_paper);
         auto run_phase=[&] {
         run_transactions(cfg.official_ycsb_e_stream,worker,deadline,
             [&]{return !stopped && (timed || cursor<total);},
             [&](const TransactionTrace* request) {
             const auto i=cursor;
             cursor+=count;
-            const auto& txn=request ? *request : trace.transactions()[i%total];
+            const auto& txn=stream?stream->next():request ? *request : trace.transactions()[i%total];
             std::vector<detail::HierarchyRequest> streamed_plan;
             std::vector<std::vector<detail::HierarchyRequest>> streamed_operation_plans;
             if(cfg.official_ycsb_e_stream && cfg.protocol==PolicyProtocol::Hierarchy && !cfg.leaf_hierarchy && !cfg.separator_hierarchy && !conversions)
@@ -227,9 +246,10 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 const auto id=begun.id;age=begun.age;active_attempt=true;
                 TxnResult outcome=TxnResult::Ok;
                 bool touched=false,pending_stale=false;
-                if(kvl && (txn.operations.size()!=1 || (txn.operations[0].kind!=OperationKind::Insert &&
+                BTreeGriffin::Transaction griffin_tx(griffin,worker);
+                if((kvl || (cfg.griffin_ppl && !paper)) && (txn.operations.size()!=1 || (txn.operations[0].kind!=OperationKind::Insert &&
                    txn.operations[0].kind!=OperationKind::RangeRead)))
-                    throw std::invalid_argument("KVL slots require one scan or insert");
+                    throw std::invalid_argument("single-operation index protocol requires one scan or insert");
                 std::uint64_t early_in_attempt=0;
                 pending.clear();
                 const auto own_write=[&](idx_key_t key)->const IndexMutation* {
@@ -375,7 +395,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                         // ExactRange is an equivalent compatibility tag.
                         if((cfg.protocol==PolicyProtocol::Predicate && !acquire(LockMode::S,range,LockKind::Predicate)) ||
                            (cfg.protocol==PolicyProtocol::ExactRange && !acquire(LockMode::S,range,LockKind::ExactRange))) break;
-                        if((cfg.protocol==PolicyProtocol::Precision || cfg.protocol==PolicyProtocol::Griffin) &&
+                        if(!griffin && (cfg.protocol==PolicyProtocol::Precision || cfg.protocol==PolicyProtocol::Griffin) &&
                            !acquire(LockMode::S,range,cfg.protocol==PolicyProtocol::Griffin?LockKind::GriffinPredicate:LockKind::PrecisionPredicate))break;
                         if(classic) {
                             auto& before=key_before[worker];auto& after=key_after[worker];
@@ -450,9 +470,43 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                             }
                         } else if(cfg.protocol==PolicyProtocol::Griffin) {
                             auto& rows=scans[worker];
-                            try {index.scan_range_into(range,rows);}
-                            catch(const IndexSyncPending&) {++m.index_pending_aborts;pending_stale=true;outcome=TxnResult::Conflict;break;}
+                            const auto scan_start=Clock::now();
+                            if(cfg.bw_rescan)griffin->baseline_scan(range,rows,paper_limit);
+                            else if(griffin){
+                                ++s.lock_acquires;
+                                try {griffin_tx.scan(range,rows,paper?paper_limit:0);}
+                                catch(const IndexSyncPending& hit){
+                                    pending_stale=!hit.active;
+                                    if(pending_stale)++m.index_pending_aborts;
+                                    outcome=TxnResult::Conflict;
+                                    break;
+                                }
+                            }else index.scan_range_into(range,rows);
+                            s.tree_access_ns+=ns(Clock::now()-scan_start);++s.scan_calls;
                             s.rows_scanned+=rows.size();
+                            if(paper){
+                                s.rows_found+=rows.size();
+                                if(cfg.griffin_pause_ms)
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(cfg.griffin_pause_ms));
+                                if(cfg.bw_rescan){
+                                    auto& again=rechecks[worker];
+                                    const auto bound=paper_limit && rows.size()==paper_limit?rows.back().key+1:op.end_key;
+                                    const auto rescan_start=Clock::now();
+                                    griffin->baseline_scan(KeyRangeEnt::half_open(op.key,bound),again,paper_limit);
+                                    s.tree_access_ns+=ns(Clock::now()-rescan_start);
+                                    ++s.scan_calls;
+                                    s.rows_rechecked+=again.size();
+                                    if(!std::equal(rows.begin(),rows.end(),again.begin(),again.end(),
+                                        [](const auto& a,const auto& b){return a.key==b.key;}))
+                                        outcome=TxnResult::Conflict;
+                                }
+                                continue;
+                            }
+                            if(griffin){
+                                for(const auto& row:rows)
+                                    account_value(row.key,static_cast<const std::uint64_t*>(row.value));
+                                continue;
+                            }
                             auto& requests=record_requests[worker];requests.clear();
                             for(const auto& row:rows)requests.push_back(KeyRangeEnt::point(row.key));
                             if(!acquire_batch(LockMode::S,requests,LockKind::Record))break;
@@ -512,7 +566,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                         }
                         if(cfg.protocol==PolicyProtocol::Precision) {
                             if(!detail::precision_point_fused(op,acquire))break;
-                        } else if(cfg.protocol==PolicyProtocol::Griffin) {
+                        } else if(cfg.protocol==PolicyProtocol::Griffin && !griffin) {
                             // Griffin is phantom avoidance, not value isolation.
                             // The paper explicitly measured only single-operation
                             // index transactions (§V-A). Add record 2PL for our
@@ -525,16 +579,42 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                 membership=own?own->remove:!index.lookup(op.key,old);
                             }
                             if(membership && !acquire(LockMode::X,KeyRangeEnt::point(op.key),LockKind::GriffinUpdate))break;
-                        } else if(!classic && cfg.protocol!=PolicyProtocol::Hierarchy && cfg.protocol!=PolicyProtocol::None &&
+                        } else if(!griffin && !classic && cfg.protocol!=PolicyProtocol::Hierarchy && cfg.protocol!=PolicyProtocol::None &&
                                   !acquire(read?LockMode::S:LockMode::X,KeyRangeEnt::point(op.key),kind))break;
                         if(read) {
                             ++s.reads;void* value=nullptr;
+                            if(paper){s.rows_found+=index.lookup(op.key,value);continue;}
                             if(own_write(op.key))account_value(op.key,nullptr);
                             else if(index.lookup(op.key,value))account_value(op.key,static_cast<const std::uint64_t*>(value));
                         } else {
                             if(op.kind==OperationKind::Update)++s.updates;
                             else if(op.kind==OperationKind::Insert)++s.inserts;
                             else ++s.deletes;
+                            if(griffin){
+                                const auto start=Clock::now();
+                                const bool remove=op.kind==OperationKind::Delete;
+                                if(cfg.bw_rescan){
+                                    auto rc=index.insert(op.key,&paper_payload);
+                                    if(rc==AbortConflict && ppl_study)outcome=TxnResult::Conflict;
+                                    else if(rc!=RCOK && rc!=AbortConflict)outcome=TxnResult::Error;
+                                    s.insert_ns+=ns(Clock::now()-start);
+                                    continue;
+                                }
+                                const auto* value=paper?&paper_payload:remove?nullptr:&op.value;
+                                if(retain_values && value){
+                                    values[worker].push_back(*value);
+                                    value=&values[worker].back();
+                                }
+                                const auto rc=griffin_tx.write({op.key,value,remove},ppl_study);
+                                if(griffin_tx.published())++s.lock_acquires;
+                                s.insert_ns+=ns(Clock::now()-start);
+                                if(rc!=RCOK){
+                                    if(retain_values && value)values[worker].pop_back();
+                                    outcome=rc==AbortConflict?TxnResult::Conflict:TxnResult::Error;
+                                    break;
+                                }
+                                continue;
+                            }
                             if(cfg.deneva_insert_behavior && op.kind==OperationKind::Insert) {
                                 auto& nodes=leaf_scratch[worker];
                                 if(!index.hierarchy_cover_into(KeyRangeEnt::point(op.key),nodes) || nodes.empty()){outcome=TxnResult::Error;break;}
@@ -581,8 +661,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                     }
                 }
                 if(!index.healthy())throw std::runtime_error("data backend failed; retain active transaction");
-                if(outcome==TxnResult::Ok)outcome=prepare(id).result;
-                if(outcome==TxnResult::Ok) {
+                if(griffin)griffin_tx.finish(outcome==TxnResult::Ok);
+                else if(outcome==TxnResult::Ok)outcome=prepare(id).result;
+                if(!griffin && outcome==TxnResult::Ok) {
                     const auto insert_begin=Clock::now();
                     const bool retained=retain_values && !pending.empty() && !pending.front().remove;
                     if(retained) {
@@ -606,9 +687,14 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                             outcome=TxnResult::Conflict;
                             rc=RCOK;
                         }
-                    } else rc=index.apply_batch(pending);
+                    } else {
+                        rc=index.apply_batch(pending);
+                    }
                     s.insert_ns+=ns(Clock::now()-insert_begin);
-                    if(rc==AbortCapacity){++s.lock_capacity_aborts;outcome=TxnResult::Conflict;}
+                    if(rc==AbortConflict && cfg.protocol==PolicyProtocol::Griffin){
+                        if(retained)values[worker].pop_back();
+                        outcome=TxnResult::Conflict;
+                    } else if(rc==AbortCapacity){if(retained)values[worker].pop_back();++s.lock_capacity_aborts;outcome=TxnResult::Conflict;}
                     else if(rc!=RCOK){++s.index_errors;outcome=TxnResult::Error;}
                 }
                 // A failed/uncertain data mutation keeps its transaction active:
@@ -625,13 +711,21 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 }
                 if(outcome==TxnResult::Ok) {
                     const auto finish=Clock::now();
-                    if(finish<deadline)++s.committed;
+                    if(finish<deadline){
+                        ++s.committed;
+                        if(paper && txn.operations.front().kind==OperationKind::Insert)++m.paper_insert_c;
+                        if(paper && txn.operations.front().kind==OperationKind::RangeRead)++m.paper_scan_c;
+                    }
                     else ++s.late_commits;
                     completed=true;
                     p.attempt.add(ns(finish-attempt_start));p.logical.add(ns(finish-logical_start));return false;
                 }
                 if(early_in_attempt)++m.deneva_partial_write_aborts;
-                if(Clock::now()<deadline)++s.aborted; else ++s.late_aborts;
+                if(Clock::now()<deadline){
+                    ++s.aborted;
+                    if(paper && txn.operations.front().kind==OperationKind::Insert)++m.paper_insert_r;
+                    if(paper && txn.operations.front().kind==OperationKind::RangeRead)++m.paper_scan_r;
+                }else ++s.late_aborts;
                 if(outcome==TxnResult::Conflict && !pending_stale)++s.lock_conflicts;
                 if(outcome==TxnResult::Wounded)++m.wound_aborts;
                 if(outcome==TxnResult::Deadline)++m.deadline_aborts;
@@ -738,6 +832,8 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         pm.deescalation_attempts+=m.deescalation_attempts;pm.deescalations+=m.deescalations;pm.deescalation_failures+=m.deescalation_failures;
         pm.warmup_committed+=m.warmup_committed;pm.warmup_aborted+=m.warmup_aborted;
         pm.state_rdma_operations+=m.state_rdma_operations;
+        pm.paper_insert_c+=m.paper_insert_c;pm.paper_insert_r+=m.paper_insert_r;
+        pm.paper_scan_c+=m.paper_scan_c;pm.paper_scan_r+=m.paper_scan_r;
         pm.index_pending_aborts+=m.index_pending_aborts;
         if(m.logical_started) {
             if(!pm.active_workers)pm.worker_min_committed=s.committed;

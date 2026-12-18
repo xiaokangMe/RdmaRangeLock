@@ -136,7 +136,7 @@ def csv_row(output: str) -> dict[str, str]:
             "lock_acquires": str(lock_acquires),
             **{key: str(metrics.get(key, "")) for key in (
                 "leaf_s_acquires", "leaf_x_acquires", "parent_s_acquires", "parent_x_acquires",
-                "key_acquires", "row_s_acquires", "row_x_acquires", "leaf_conflicts")},
+                "key_acquires", "row_s_acquires", "row_x_acquires", "leaf_conflicts", "internal_splits", "splits")},
             "lock_conflicts": str(measurement.get("conflicts", 0) + measurement.get("deadlocks", 0) + measurement.get("timeouts", 0)),
             "elapsed_ns": str(window_ns),
             "throughput_committed_txn_s": str(measurement["tps"]),

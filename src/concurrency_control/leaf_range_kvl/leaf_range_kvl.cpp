@@ -105,9 +105,43 @@ struct Index::Impl {
     WaitPolicy policy;
     Granularity granularity;
     std::chrono::milliseconds wait_timeout;
-    std::vector<std::unique_ptr<Page>> pages;
-    std::mutex page_directory;
-    std::atomic<std::uint64_t> directory_wait_ns{0};
+    // Append-only directory. Block b contains ids [2^b, 2^(b+1)).
+    // Published pages stay valid until the index is destroyed.
+    struct Directory {
+        using Cell = std::atomic<Page*>;
+        std::atomic<Cell*> blocks[64];
+        std::atomic<std::uint64_t> count{0};
+        Directory() {
+            for (auto& p : blocks) p.store(nullptr, std::memory_order_relaxed);
+        }
+        ~Directory() {
+            const auto n = count.load();
+            for (std::uint64_t id = 1; id <= n; ++id) delete get(id);
+            for (auto& p : blocks) delete[] p.load();
+        }
+        Page* get(std::uint64_t id) const {
+            if (!id) return nullptr;
+            const unsigned b = 63 - __builtin_clzll(id);
+            auto* block = blocks[b].load(std::memory_order_acquire);
+            return block ? block[id - (1ULL << b)].load(std::memory_order_acquire) : nullptr;
+        }
+        Page* publish(std::unique_ptr<Page> page) {
+            const auto id = count.fetch_add(1, std::memory_order_relaxed) + 1;
+            const unsigned b = 63 - __builtin_clzll(id);
+            const auto size = 1ULL << b;
+            auto* block = blocks[b].load(std::memory_order_acquire);
+            if (!block) {
+                std::unique_ptr<Cell[]> fresh(new Cell[size]);
+                for (std::size_t j=0; j<size; ++j) fresh[j].store(nullptr, std::memory_order_relaxed);
+                if (blocks[b].compare_exchange_strong(block, fresh.get()))
+                    block = fresh.release();
+            }
+            page->id = id;
+            auto* result = page.release();
+            block[id-size].store(result, std::memory_order_release);
+            return result;
+        }
+    } pages;
     std::atomic<std::uint64_t> scan_ns{0};
     std::atomic<std::uint64_t> insert_ns{0};
     std::atomic<std::uint64_t> lock_ns{0};
@@ -122,6 +156,7 @@ struct Index::Impl {
     std::atomic<std::uint64_t> key_acquires{0}, key_conflicts{0}, key_waits{0}, wounds{0};
     std::atomic<std::uint64_t> row_s_acquires{0}, row_x_acquires{0}, row_conflicts{0};
     std::atomic<std::uint64_t> wound_aborts{0}, validation_aborts{0};
+    std::atomic<std::uint64_t> internal_splits{0};
     std::atomic<std::uint64_t> splits{0}, inserts{0}, deletes{0}, undos{0};
     std::atomic<std::uint64_t> held_locks{0}, peak_locks{0};
     std::unique_ptr<RidLock[]> lock_arena;
@@ -151,27 +186,14 @@ struct Index::Impl {
     }
 
     Page* make_page(bool leaf) {
-        std::lock_guard<std::mutex> guard(page_directory);
         auto page = std::make_unique<Page>();
-        page->id = pages.size() + 1;
         page->leaf = leaf;
         page->keys.reserve(order);
         page->children.reserve(order + 1);
-        auto* result = page.get();
-        pages.push_back(std::move(page));
-        return result;
+        return pages.publish(std::move(page));
     }
 
-    Page* page_by_id(std::uint64_t id) {
-        std::unique_lock<std::mutex> guard(page_directory, std::defer_lock);
-        const auto wait_begin = std::chrono::steady_clock::now();
-        guard.lock();
-        directory_wait_ns.fetch_add(
-            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - wait_begin).count()),
-            std::memory_order_relaxed);
-        return id && id <= pages.size() ? pages[id - 1].get() : nullptr;
-    }
+    Page* page_by_id(std::uint64_t id) const { return pages.get(id); }
 
     std::size_t leaf_size(const Page* page) const {
         std::size_t count = 0;
@@ -211,8 +233,7 @@ struct Index::Impl {
         return granularity == Granularity::Middle;
     }
 
-    // Parent splits reparent children without latching every child. Writers
-    // of the topology are serialized by tree_latch. Readers holding only
+    // The offline builder can reparent children. Readers holding only
     // the leaf latch use acquire/release on the actual parent link.
     static void attach(Page* child, Page* parent) {
         __atomic_store_n(&child->parent, parent, __ATOMIC_RELEASE);
@@ -326,7 +347,7 @@ struct Index::Impl {
         return lock_leaf(page, write);
     }
 
-    void unlock_tx(State& tx, Page* page, bool write) {
+    void unlock_tx(State&, Page* page, bool write) {
         if (isolation != Isolation::Strict2PL) unlock_leaf(page, write);
     }
 
@@ -610,13 +631,8 @@ struct Index::Impl {
             throw std::logic_error("unpublished Deneva page already locked");
     }
 
-    void split(State& tx, Hold& leaf) {
-        std::unique_lock<std::shared_mutex> tree(tree_latch, std::try_to_lock);
-        if (!tree.owns_lock()) {
-            leaf.release();
-            posc();
-            return;
-        }
+    // Quiescent initial load only.
+    void split_for_load(State& tx, Hold& leaf) {
         Page* page = leaf.page;
         const auto used = page->leaf ? leaf_size(page) : page->keys.size();
         if (page->retired || used < (page->leaf ? order - 1 : order)) {
@@ -626,6 +642,7 @@ struct Index::Impl {
         ++splits;
         if (page == root) {
             split_root(tx, leaf);
+            leaf.release();
             return;
         }
         std::vector<Page*> affected;
@@ -672,7 +689,7 @@ struct Index::Impl {
             Page* new_right = make_page(false);
             new_right->sm = true;
             attach(new_right, parent->parent);
-            const auto mid = parent->keys.size() / 2;
+            const auto mid = (parent->keys.size() - 1) / 2;
             separator = parent->keys[mid];
             new_right->keys.assign(parent->keys.begin() + mid + 1, parent->keys.end());
             new_right->children.assign(parent->children.begin() + mid + 1, parent->children.end());
@@ -710,6 +727,7 @@ struct Index::Impl {
         copied->prev = was_leaf ? nullptr : page->prev;
         copied->next = was_leaf ? nullptr : page->next;
         Page* right = make_page(was_leaf);
+        Hold right_hold(right, true);
         attach(right, root);
         right->sm = true;
         Entry separator;
@@ -721,7 +739,7 @@ struct Index::Impl {
             copied->next = right;
             right->prev = copied;
         } else {
-            const auto middle = copied->keys.size() / 2;
+            const auto middle = (copied->keys.size() - 1) / 2;
             separator = copied->keys[middle];
             right->keys.assign(copied->keys.begin() + middle + 1, copied->keys.end());
             right->children.assign(copied->children.begin() + middle + 1, copied->children.end());
@@ -740,7 +758,6 @@ struct Index::Impl {
             sibling.page->prev = right;
             ++sibling.page->version;
         }
-        copied_hold.release();
         page->leaf = false;
         page->keys = {separator};
         page->clusters.clear();
@@ -752,7 +769,6 @@ struct Index::Impl {
         ++copied->version;
         right->sm = false;
         ++right->version;
-        held.release();
     }
 
     void delete_page(Hold& first, std::unique_lock<std::shared_mutex>&) {
@@ -820,41 +836,180 @@ struct Index::Impl {
         ++deletes;
     }
 
-    Status insert(State& tx, Entry entry) {
+    // The caller owns both the page latch and write permission.
+    Status put(State& tx, Page* leaf, Entry entry) {
+        note_write(tx, leaf);
+        auto cluster = std::lower_bound(leaf->clusters.begin(), leaf->clusters.end(), entry.key,
+            [](const Page::Cluster& item, idx_key_t key) { return item.key < key; });
+        if (cluster == leaf->clusters.end() || cluster->key != entry.key)
+            cluster = leaf->clusters.insert(cluster, Page::Cluster{entry.key, {}});
+        auto& rids = cluster->rids;
+        auto position = std::lower_bound(rids.begin(), rids.end(), entry.rid,
+            [](const Page::RidValue& item, rid_t rid) { return item.rid < rid; });
+        if (position != rids.end() && position->rid == entry.rid) {
+            return Status::Duplicate;
+        }
+        RidLock* lock = allocate_lock(tx.id);
+        rids.insert(position, Page::RidValue{entry.rid, entry.value, lock});
+        tx.locks.push_back({lock, true});
+        ++leaf->version;
+        ++records;
+        ++inserts;
+        tx.undo.push_back(entry);
+        return Status::Ok;
+    }
+
+    // Temporary intent-word X for structural changes. Never release a
+    // transaction lock that predates this split (including Middle parent X).
+    struct SplitX {
+        Impl& index;
+        Page* owned = nullptr;
+        explicit SplitX(Impl& i) : index(i) {}
+        SplitX(const SplitX&) = delete;
+        Status take(State& tx, Page* page, bool parent, bool direct = true) {
+            if (parent && direct && index.middle())
+                return index.acquire_leaf(tx, page, true, true);
+            for (const auto& h : tx.held_leaves)
+                if (h.page == page) return index.acquire_leaf(tx, page, true, parent);
+            const auto rc = index.lock_leaf(page, true, parent);
+            if (rc == Status::Ok) owned = page;
+            return rc;
+        }
+        ~SplitX() { if (owned) index.unlock_leaf(owned, true); }
+    };
+
+    // Stack frames live until the entire propagation is complete. Only
+    // nodes on the full suffix and its first non-full parent need X.
+    struct SplitPath {
+        Page* page;
+        SplitPath* child;
+    };
+    struct LockedParent {
+        Hold& latch;
+        std::size_t slot;
+        LockedParent* above;
+    };
+
+    // storage/index_btree.cpp insert_into_parent / split_nl_insert.
+    // Every existing page we can modify is already protected here.
+    void propagate(State& tx, LockedParent* frame, Entry separator, Page* right) {
+        for (;;) {
+            Page* parent = frame->latch.page;
+            const auto slot = frame->slot;
+            attach(right, parent);
+            parent->keys.insert(parent->keys.begin() + slot, separator);
+            parent->children.insert(parent->children.begin() + slot + 1, right);
+            ++parent->version;
+            if (parent->keys.size() < order) return;
+            ++internal_splits;
+            if (parent == root) {
+                split_root(tx, frame->latch);
+                return;
+            }
+            // cut(order)-1 in the backup. Promote this key, not a copy.
+            const auto mid = (parent->keys.size() - 1) / 2;
+            separator = parent->keys[mid];
+            auto* sibling = make_page(false);
+            Hold sibling_hold(sibling, true);
+            sibling->keys.assign(parent->keys.begin()+mid+1, parent->keys.end());
+            sibling->children.assign(parent->children.begin()+mid+1, parent->children.end());
+            attach(sibling, frame->above->latch.page);
+            if (middle() && sibling->children.front()->leaf) protect_new(tx, sibling);
+            for (auto* child : sibling->children) attach(child, sibling);
+            parent->keys.resize(mid);
+            parent->children.resize(mid+1);
+            right = sibling;
+            frame = frame->above;
+        }
+    }
+
+    Status lock_path(State& tx, SplitPath* path, LockedParent* above, const Entry& entry) {
+        Page* page = path->page;
+        const bool internal = path->child != nullptr;
+        SplitX x(*this);
+        if (x.take(tx, page, internal, internal && !path->child->child) != Status::Ok)
+            return Status::Conflict;
+        Hold latch(page, true);
+        if (page->retired || page->sm || page->leaf == internal ||
+            (above && parent_of(page) != above->latch.page)) return Status::Conflict;
+        if (internal) {
+            const auto slot = page->child_slot(entry, less);
+            if (slot >= page->children.size() || page->children[slot] != path->child->page)
+                return Status::Conflict;
+            // A racing insert filled our stopping page after discovery.
+            // Do not mutate the leaf without enough ancestors locked.
+            if (!above && page != root && page->keys.size() >= order-1)
+                return Status::Conflict;
+            LockedParent frame{latch, slot, above};
+            return lock_path(tx, path->child, &frame, entry);
+        }
+        if (leaf_size(page) != order-1) return Status::Conflict;
+        const auto rc = put(tx, page, entry);
+        if (rc != Status::Ok) return rc;
+        Page* right = make_page(true);
+        const Entry separator = split_leaf_records(page, right);
+        note_write(tx, right);
+        right->prev = page;
+        right->next = page->next;
+        if (right->next) {
+            Hold sibling(right->next, true);
+            sibling.page->prev = right;
+            ++sibling.page->version;
+        }
+        propagate(tx, above, separator, right);
+        page->next = right;
+        ++splits;
+        return Status::Ok;
+    }
+
+    Status plan_split(State& tx, Page* parent, SplitPath* child, const Entry& entry) {
+        SplitPath here{parent, child};
+        if (parent != root) {
+            Hold probe(parent, false);
+            if (parent->retired || parent->sm || parent->leaf) return Status::Conflict;
+            if (parent->keys.size() >= order-1) {
+                auto* next = parent_of(parent);
+                probe.release();
+                if (!next) return Status::Conflict;
+                return plan_split(tx, next, &here, entry);
+            }
+        }
+        return lock_path(tx, &here, nullptr, entry);
+    }
+
+    Status split_insert(State& tx, Hold& probe, Entry entry) {
+        Page* leaf = probe.page;
+        Page* parent = parent_of(leaf);
+        if (!parent) {
+            if (leaf != root) return Status::Conflict;
+            SplitX root_x(*this);
+            if (root_x.take(tx, root, middle()) != Status::Ok) return Status::Conflict;
+            const auto rc = put(tx, root, entry);
+            if (rc != Status::Ok) return rc;
+            ++splits;
+            split_root(tx, probe);
+            return Status::Ok;
+        }
+        probe.release();
+        SplitPath bottom{leaf, nullptr};
+        return plan_split(tx, parent, &bottom, entry);
+    }
+
+    Status insert(State& tx, Entry entry, bool loading = false) {
         for (;;) {
             Hold first = search(entry, true);
             Page* leaf = first.page;
             if (leaf_size(leaf) >= order - 1) {
-                if (middle()) {
-                    const auto rc = lock_tx(tx, leaf, true);
-                    if (rc != Status::Ok) return rc;
-                }
-                split(tx, first);
+                if (!loading) return split_insert(tx, first, entry);
+                if (middle() && lock_tx(tx, leaf, true) != Status::Ok) return Status::Conflict;
+                split_for_load(tx, first);
                 continue;
             }
             const auto locked = lock_tx(tx, leaf, true);
             if (locked != Status::Ok) return locked;
-            note_write(tx, leaf);
-            auto cluster = std::lower_bound(leaf->clusters.begin(), leaf->clusters.end(), entry.key,
-                [](const Page::Cluster& item, idx_key_t key) { return item.key < key; });
-            if (cluster == leaf->clusters.end() || cluster->key != entry.key)
-                cluster = leaf->clusters.insert(cluster, Page::Cluster{entry.key, {}});
-            auto& rids = cluster->rids;
-            auto position = std::lower_bound(rids.begin(), rids.end(), entry.rid,
-                [](const Page::RidValue& item, rid_t rid) { return item.rid < rid; });
-            if (position != rids.end() && position->rid == entry.rid) {
-                unlock_tx(tx, leaf, true);
-                return Status::Duplicate;
-            }
-            RidLock* lock = allocate_lock(tx.id);
-            rids.insert(position, Page::RidValue{entry.rid, entry.value, lock});
-            tx.locks.push_back({lock, true});
-            ++leaf->version;
-            ++records;
-            ++inserts;
-            tx.undo.push_back(entry);
+            const auto rc = put(tx, leaf, entry);
             unlock_tx(tx, leaf, true);
-            return Status::Ok;
+            return rc;
         }
     }
 
@@ -1173,7 +1328,7 @@ Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std
 void Index::load(const std::vector<Entry>& entries) {
     auto tx = begin();
     for (const auto& entry : entries)
-        if (insert(*tx, entry) != Status::Ok) throw std::invalid_argument("initial load failed");
+        if (impl_->insert(*tx->state_, entry, true) != Status::Ok) throw std::invalid_argument("initial load failed");
     if (commit(*tx) != Status::Ok) throw std::invalid_argument("initial load commit failed");
 }
 
@@ -1200,14 +1355,17 @@ bool Index::validate() const {
     bool have_leaf = false;
     bool locks_released = true;
     {
-        std::lock_guard<std::mutex> guard(impl_->page_directory);
-        for (const auto& page : impl_->pages)
+        const auto n = impl_->pages.count.load();
+        for (std::uint64_t id=1; id<=n; ++id) {
+            auto* page = impl_->pages.get(id);
+            if (!page) return false;
             if (page->intent_lock.load(std::memory_order_acquire) != 0) {
                 std::fprintf(stderr, "validate: page %llu intent_lock=%llu\n",
                              (unsigned long long)page->id,
                              (unsigned long long)page->intent_lock.load(std::memory_order_acquire));
                 locks_released = false;
             }
+        }
     }
     if (!locks_released) return false;
     const auto used = std::min(impl_->lock_next.load(std::memory_order_acquire), kLockArena);
@@ -1295,7 +1453,7 @@ std::size_t Index::height() const {
 
 Metrics Index::metrics() const {
     Metrics m;
-    m.directory_wait_ns = impl_->directory_wait_ns.load(std::memory_order_relaxed);
+    m.directory_wait_ns = 0; // no directory mutex
     m.scan_ns = impl_->scan_ns.load(std::memory_order_relaxed);
     m.insert_ns = impl_->insert_ns.load(std::memory_order_relaxed);
     m.lock_ns = impl_->lock_ns.load(std::memory_order_relaxed);
@@ -1315,16 +1473,14 @@ Metrics Index::metrics() const {
     m.wounds = impl_->wounds.load(std::memory_order_relaxed);
     m.wound_aborts = impl_->wound_aborts.load(std::memory_order_relaxed);
     m.validation_aborts = impl_->validation_aborts.load(std::memory_order_relaxed);
+    m.internal_splits = impl_->internal_splits.load(std::memory_order_relaxed);
     m.splits = impl_->splits.load(std::memory_order_relaxed);
     m.physical_inserts = impl_->inserts.load(std::memory_order_relaxed);
     m.physical_deletes = impl_->deletes.load(std::memory_order_relaxed);
     m.undo_actions = impl_->undos.load(std::memory_order_relaxed);
     m.live_leaf_locks = impl_->held_locks.load(std::memory_order_relaxed);
     m.peak_leaf_locks = impl_->peak_locks.load(std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> guard(impl_->page_directory);
-        m.pages = impl_->pages.size();
-    }
+    m.pages = impl_->pages.count.load(std::memory_order_relaxed);
     return m;
 }
 

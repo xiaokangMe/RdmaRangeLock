@@ -271,14 +271,13 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
                       double_range ? leaf::Granularity::Double
                                    : leaf::Granularity::Single);
     const auto load_start = Clock::now();
+    std::vector<leaf::Entry> batch;
+    batch.reserve(4096);
     for (std::uint64_t first = 0; first < c.keys; first += 4096) {
-        auto tx = index.begin();
+        batch.clear();
         for (auto rank = first; rank < std::min(c.keys, first + 4096); ++rank)
-            if (index.insert(*tx, {rrl::workload_seed_key(shared_trace.config(), rank),
-                                   rank + 1, rank}) != Status::Ok)
-                throw std::runtime_error("initial load failed");
-        if (index.commit(*tx) != Status::Ok)
-            throw std::runtime_error("load commit failed");
+            batch.push_back({rrl::workload_seed_key(shared_trace.config(), rank), rank + 1, rank});
+        index.load(batch);
     }
     const auto load_s = std::chrono::duration<double>(Clock::now() - load_start).count();
     if (!index.validate() || index.size() != c.keys)
@@ -333,6 +332,7 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
               << ",\"tree_latch_wait_ns\":" << after.tree_latch_wait_ns - before.tree_latch_wait_ns
               << ",\"wounds\":" << after.wounds - before.wounds
               << ",\"validation_aborts\":" << after.validation_aborts - before.validation_aborts
+              << ",\"internal_splits\":" << after.internal_splits - before.internal_splits
               << ",\"splits\":" << after.splits - before.splits << "}}\n";
     return 0;
 } catch (const std::exception& error) {

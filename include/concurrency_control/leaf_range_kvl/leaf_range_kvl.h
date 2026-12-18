@@ -16,19 +16,14 @@ namespace rrl::leaf {
 // std::atomic operations. There is no global lock table, no std::map/std::set
 // and no lock-manager mutex.
 //
-// Lock modes used per leaf (pgm bit layout, S=bits16..31, X=bits0..15):
-//   * scan   : brief S around the page read
-//   * insert : brief X around the physical insertion
-// Transaction duration protection is provided without a lock table:
-//   * an inserted key holds an atomic X slot in a fixed-size open-addressed
-//     table until commit, so scans never read uncommitted rows;
-//   * every scanned leaf records its version; commit revalidates all versions
-//     and aborts if a concurrent insert/split changed a leaf the scan read.
+// Structural split X locks are temporary. The inserted record keeps its
+// transaction owner until commit/undo. Online splits propagate up to the
+// first parent with room or grow the root. Use load() for quiescent construction of a multi-level tree.
 enum class Status { Ok, NotFound, Duplicate, Conflict, Invalid };
 enum class Start { Equal, GreaterEqual, Greater };
 enum class Stop { Less, LessEqual, Equal };
-// Strict2PL: scans hold leaf S and writes hold leaf X until commit; phantom
-// prevention is entirely lock-based (no read-set version validation).
+// Strict2PL: scan S and ordinary insert X last until transaction end.
+// A split uses parent then leaf X and retains the inserted record owner.
 // Strict: brief leaf S/X plus commit-time leaf version validation (OCC).
 // ReadCommitted: a scan skips uncommitted keys and commit does not revalidate;
 // committed rows are never dirty-read, but concurrent inserts are not blocked.
@@ -68,6 +63,7 @@ struct Metrics {
     std::uint64_t wounds{0};
     std::uint64_t wound_aborts{0};
     std::uint64_t validation_aborts{0};
+    std::uint64_t internal_splits{0};
     std::uint64_t splits{0};
     std::uint64_t physical_inserts{0};
     std::uint64_t physical_deletes{0};

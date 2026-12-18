@@ -261,6 +261,16 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         } else throw std::invalid_argument("unknown option: " + option);
     }
 
+    if(cc=="citron-native" || cc=="citron-no-wait"){
+        if(!official_ycsb_e(config.kind) || policy.txn_state_port || !policy.coordinator_host.empty() ||
+           (cc=="citron-native" && seen_options.count("--wait-policy")))
+            throw std::invalid_argument("Citron variants require local YCSB-E. Native owns the wait policy, omit --wait-policy");
+        options.citron_variant=cc;
+        cc="citron";
+        if(!seen_options.count("--execution-mode"))policy.use_coroutines=false;
+    }
+    if(!extra.citron_starvation_us || extra.citron_starvation_us>1000000)
+        throw std::invalid_argument("citron-starvation-us must be in 1..1000000");
     if(extra.citron_tree_height>((cc=="citron" && official_ycsb_e(config.kind))?15u:10u) || !extra.citron_k || extra.citron_k>2 || !extra.citron_m || extra.citron_m>16 ||
        !extra.citron_wait_us || extra.citron_wait_us>1000000 || extra.rolex_hugepages>1 ||
        !extra.rolex_segment_keys || extra.rolex_segment_keys>16777216 || extra.rolex_epsilon>16777216)

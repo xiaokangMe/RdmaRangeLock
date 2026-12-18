@@ -32,8 +32,8 @@ struct Held {
     unsigned count=0, children=0;
 };
 struct alignas(64) Slot {
-    // Excludes metadata handoff only during a lock/unlock call. No slot
-    // remains busy while the transaction is accessing the data index.
+    // Dynamic no-wait pins calls. Dynamic Bakery pins through release
+    // so a grower can drain holders without blocking their unlocks.
     std::atomic<bool> busy{false};
     void enter(){
         while(busy.exchange(true,std::memory_order_acquire))
@@ -99,7 +99,8 @@ struct Stream::Impl {
     unsigned height,shift,m,k;
     size_t workers;
     std::chrono::nanoseconds wait;
-    const bool dynamic;
+    const bool dynamic, native;
+    const std::chrono::nanoseconds starvation;
     Layout layout;
     Word& word(U i) const {return layout.at(i,height);}
     alignas(64) Word capacity{0},maximizer{0};
@@ -107,9 +108,9 @@ struct Stream::Impl {
     std::unique_ptr<Slot[]> slots;
     explicit Impl(const LockManagerConfig& c,unsigned address_height)
         :tree(c.tree_height),height(tree.height()),shift(63-6-2*address_height),
-         m(c.client.m),k(c.client.k),workers(c.max_sessions),wait(c.client.t_wait_ns),dynamic(height<address_height),layout(tree) {
+         m(c.client.m),k(c.client.k),workers(c.max_sessions),wait(c.client.t_wait_ns),dynamic(height<address_height),native(!c.no_wait),starvation(c.client.leaf_starvation_ns),layout(tree) {
         if(!workers || workers>4096 || height>address_height || address_height>max_height || !k || k>2 || !m || m>16 ||
-           !c.no_wait || !c.shared_as_exclusive || !c.server_host.empty() || wait.count()<=0)
+           !c.shared_as_exclusive || !c.server_host.empty() || wait.count()<=0)
             throw std::invalid_argument("invalid local Citron stream geometry");
         capacity.store(tree.units());
         slots.reset(new Slot[workers]);
@@ -226,33 +227,96 @@ struct Stream::Impl {
         while(s.count)release(s.held[--s.count]);
         s.owner=0;
     }
-    bool claim(Slot& s,U i,U l,U r) {
+    static void relax(unsigned& spins){
+        if (++spins==256) { spins=0; std::this_thread::yield(); }
+#if defined(__i386__) || defined(__x86_64__)
+        else __builtin_ia32_pause();
+#endif
+    }
+
+    // Algorithm 2 lines 9-11. Only the 15-bit TMax field is incremented.
+    // No return path between fetching the old TMax and reaching our turn.
+    // One request per worker, <=4096 workers, 32768 distinct ticket values.
+    void bakery(Slot& s,Word& w) {
+        U v=w.load();
+        while(!w.compare_exchange_weak(v,inc(v,issued,ticket))) {}
+        const U mine=(v>>issued)&ticket;
+        ++s.stats.tickets;
+        if(((v>>served)&ticket)==mine)return;
+        ++s.stats.queued;
+        const auto start=Clock::now();
+        unsigned spins=0;
+        while(((w.load()>>served)&ticket)!=mine){
+            // A common ancestor may itself be draining the first subrange.
+            // Break that cycle, but still service our outstanding ticket.
+            if(s.count && !ancestors_clear(s.held[0].node))release(s.held[--s.count]);
+            relax(spins);
+        }
+        s.stats.ticket_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now()-start).count();
+    }
+    enum class Result { Granted, Retry, Promote, Restart };
+    Result claim(Slot& s,U i,U l,U r) {
         auto& w=word(i);
         const bool leaf=tree.is_leaf(i);
-        auto& h=s.held[s.count];
-        h.node=i;h.mask=0;h.count=0;
-        // No-wait admission. Reserve a ticket only if immediately served.
+        const unsigned prefix=s.count;
+        auto& h=s.held[prefix];
+        h.node=i;h.mask=0;h.count=0;h.children=0;
         if(!leaf){
-            U v=w.load();
-            do {
-                if((v&occ) || ((v>>issued)&ticket)!=((v>>served)&ticket))return false;
-            }while(!w.compare_exchange_weak(v,inc(v,issued,ticket)));
-        }
-        const auto t1=Clock::now();
-        if(!ancestors_clear(i)){
-            if(!leaf) {
+            if(native)bakery(s,w);
+            else {
                 U v=w.load();
-                while(!w.compare_exchange_weak(v,inc(v,served,ticket))) {}
+                do {
+                    if((v&occ) || ((v>>issued)&ticket)!=((v>>served)&ticket))return Result::Retry;
+                }while(!w.compare_exchange_weak(v,inc(v,issued,ticket)));
             }
-            return false;
         }
+        auto cancel=[&](Result reason){
+            if(!leaf)release(h); // now serving us, Occ not yet set
+            return reason;
+        };
+        if(prefix!=s.count)return cancel(Result::Restart);
+        unsigned spins=0;
+        Clock::time_point first_failure{},t1;
+        U cleared=i;
         if(leaf){
             const U base=(i-tree.first_leaf_index())*64;
             h.mask=leaf_mask(l,r,base,base+64);
+        }
+        for(;;){
+            // Lines 12-19. Read from the nearest ancestor upward.
+            // Local reads are sequential, so time the entire successful pass.
+            if(cleared==i)t1=Clock::now();
+            U blocked=0;
+            for(U x=cleared;x!=1;){
+                x=tree.parent(x);
+                if(word(x).load()&occ){blocked=x;break;}
+            }
+            if(blocked){
+                if(!native)return cancel(Result::Retry);
+                while(word(blocked).load()&occ){
+                    if(prefix && !ancestors_clear(s.held[0].node))return cancel(Result::Restart);
+                    relax(spins);
+                }
+                // Algorithm 2 line 19. Keep the earliest local read time
+                // for Eq. 1. If it expired, restart step (b) with the
+                // same serving ticket before publishing any occupancy.
+                cleared=Clock::now()-t1>wait*9999/10000 ? i : blocked;
+                continue;
+            }
+            if(!leaf){w.fetch_or(occ);break;}
             U v=w.load();
-            do { if(v&h.mask)return false; }while(!w.compare_exchange_weak(v,v|h.mask));
-        }else w.fetch_or(occ);
-        ++s.count; // every later failure must undo occupancy and notifications
+            while(!(v&h.mask) && !w.compare_exchange_weak(v,v|h.mask)) {}
+            if(!(v&h.mask))break;
+            if(!native)return Result::Retry;
+            cleared=i; // leaf mask conflict: line 26 returns to step (b)
+            if(prefix && !ancestors_clear(s.held[0].node))return Result::Restart;
+            const auto now=Clock::now();
+            if(first_failure==Clock::time_point{})first_failure=now;
+            if(now-first_failure>=starvation)return Result::Promote;
+            relax(spins);
+        }
+        ++s.count;
         const auto t0=Clock::now();
         const unsigned depth=tree.depth_of(i);
         // §3.5.5. Notify parent, then every m levels. Redirect a high
@@ -266,17 +330,20 @@ struct Stream::Impl {
             bump(word(x),0);
             h.notified[h.count++]=x;
         }
-        if(i!=1 && Clock::now()-t1>wait*9999/10000)return false;
+        if(i!=1 && Clock::now()-t1>wait*9999/10000){
+            ++s.stats.notify_retries;
+            return Result::Retry;
+        }
         // Local SC check also closes the ancestor race under OS preemption.
-        if(!ancestors_clear(i))return false;
-        if(leaf)return true;
+        if(!native && !ancestors_clear(i))return Result::Retry;
+        if(leaf)return Result::Granted;
         // §3.8: skip the time window only after claiming all 256 bits.
         if(depth+1==height){
             for(;h.children<4;++h.children){
                 U empty=0;
                 if(!word(tree.child(i,h.children)).compare_exchange_strong(empty,~U{0}))break;
             }
-            if(h.children==4)return true;
+            if(h.children==4)return Result::Granted;
             while(h.children)word(tree.child(i,--h.children)).store(0);
         }
         while(Clock::now()-t0<wait) {
@@ -284,7 +351,22 @@ struct Stream::Impl {
             __builtin_ia32_pause();
 #endif
         }
-        return settled(i,depth);
+        if(!native)return settled(i,depth)?Result::Granted:Result::Retry;
+        // Lines 35-36: wait on the unsettled counter pair, not a full rescan.
+        U first=i;
+        for(unsigned j=0;j<m && j+depth<height;++j){
+            const U end=first+(U{1}<<(2*j));
+            for(U x=first;x<end;++x){
+                for(;;){
+                    U v=word(x).load();
+                    if(((v>>done)&counter)==(v&counter))break;
+                    if(prefix && !ancestors_clear(s.held[0].node))return Result::Restart;
+                    relax(spins);
+                }
+            }
+            first=tree.child(first,0);
+        }
+        return Result::Granted;
     }
 };
 Stream::Stream(const LockManagerConfig& c,unsigned address_height):impl(new Impl(c,address_height)){}
@@ -311,17 +393,44 @@ rrl::RC Stream::lock(rrl::txnid_t id,rrl::LockMode mode,const rrl::KeyRangeEnt& 
     const U lo=r.StartKey>>impl->shift;
     const U hi=mode==LockMode::X?lo+1:((r.EndKey-1)>>impl->shift)+1;
     if(mode==LockMode::S)++s.stats.shared_mapped_to_exclusive;
+    if(impl->native && s.owner){++s.stats.lock_errors;return ERROR;}
     try {
-        if(impl->dynamic && !impl->ensure(hi)){++s.stats.lock_aborts;return Abort;}
+        while(impl->dynamic && !impl->ensure(hi)){
+            if(!impl->native){++s.stats.lock_aborts;return Abort;}
+            std::this_thread::yield();
+        }
     }catch(const std::bad_alloc&){++s.stats.lock_errors;return ERROR;}
     Access access(s,impl->dynamic);
     if(s.owner){++s.stats.lock_errors;return ERROR;}
     U nodes[2];
-    const auto n=impl->cover(lo,hi,nodes);
+    auto n=impl->cover(lo,hi,nodes);
     s.owner=id;
-    for(unsigned j=0;j<n;++j)if(!impl->claim(s,nodes[j],lo,hi)){
-        impl->drop(s);++s.stats.lock_aborts;return Abort;
+    for(unsigned j=0;j<n;){
+        const auto rc=impl->claim(s,nodes[j],lo,hi);
+        if(rc==Impl::Result::Granted){++j;continue;}
+        if(!impl->native){impl->drop(s);++s.stats.lock_aborts;return Abort;}
+        if(rc==Impl::Result::Promote){
+            ++s.stats.fallbacks;
+            nodes[j]=impl->tree.parent(nodes[j]);
+            // Sibling leaves can collapse to one lock. Never queue behind
+            // a descendant held by this same request.
+            if(n==2 && nodes[j]==impl->lowest(lo,hi)){
+                nodes[0]=nodes[j];n=1;
+                while(s.count)impl->release(s.held[--s.count]);
+                j=0;
+            }
+        }else if(rc==Impl::Result::Restart){
+            ++s.stats.restarts;
+            while(s.count)impl->release(s.held[--s.count]);
+            j=0;
+        }else{
+            // Line 7 retries the current node after unwinding its notifications.
+            while(s.count>j)impl->release(s.held[--s.count]);
+        }
     }
+    // With Bakery, a grower must never pin the slot of an owner whose
+    // release is needed by another queued worker. Pin through unlock_all.
+    if(impl->native && impl->dynamic)access.slot=nullptr;
     ++s.stats.lock_grants;
     return RCOK;
 }
@@ -329,10 +438,12 @@ rrl::RC Stream::unlock(rrl::txnid_t,const rrl::KeyRangeEnt&,rrl::LockKind){retur
 rrl::RC Stream::unlock_all(rrl::txnid_t id){
     if(local.manager!=impl.get())return rrl::ERROR;
     auto& s=*local.slot;
-    Access access(s,impl->dynamic);
+    Access access(s,impl->dynamic && !impl->native);
     ++s.stats.unlock_calls;
     if(s.owner && s.owner!=id){++s.stats.unlock_failures;return rrl::ERROR;}
+    if(!s.owner)return rrl::RCOK;
     impl->drop(s);
+    if(impl->native && impl->dynamic)s.leave();
     return rrl::RCOK;
 }
 // Called only at the worker barrier or after join.
@@ -352,6 +463,8 @@ CitronLockManager::Diagnostics Stream::diagnostics()const{
     d.sessions=impl->workers;
     for(size_t i=0;i<impl->workers;++i){
         const auto& a=impl->slots[i].stats;
+        d.tickets+=a.tickets;d.queued+=a.queued;d.ticket_ns+=a.ticket_ns;
+        d.fallbacks+=a.fallbacks;d.notify_retries+=a.notify_retries;d.restarts+=a.restarts;
         d.lock_calls+=a.lock_calls;d.lock_grants+=a.lock_grants;
         d.lock_aborts+=a.lock_aborts;d.lock_errors+=a.lock_errors;
         d.unlock_calls+=a.unlock_calls;d.unlock_failures+=a.unlock_failures;

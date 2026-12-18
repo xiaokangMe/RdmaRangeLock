@@ -28,6 +28,7 @@ public:
     struct Diagnostics {
         std::uint64_t lock_calls{0},lock_grants{0},lock_aborts{0},lock_errors{0};
         std::uint64_t unlock_calls{0},unlock_failures{0},rdma_operations{0};
+        std::uint64_t tickets{0}, queued{0}, ticket_ns{0}, fallbacks{0}, notify_retries{0}, restarts{0};
         std::uint64_t shared_mapped_to_exclusive{0},sessions{0};
     };
     Diagnostics diagnostics() const;

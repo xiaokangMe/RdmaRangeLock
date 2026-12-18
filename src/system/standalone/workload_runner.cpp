@@ -159,6 +159,7 @@ static int run(int argc, char** argv) {
     RunStats stats;
     RemoteLockManager::Diagnostics rdma_diag{};
     citron::CitronLockManager::Diagnostics citron_diag{};
+    const bool citron_native=options.citron_variant=="citron-native";
     const bool citron_stream=cc=="citron" && streamed_ycsb_e;
     const auto citron_height=extra.citron_tree_height ? extra.citron_tree_height :
         (citron_stream ? 11 : (cc=="citron" || cc=="rdma-citron") ? derive_citron_tree_height(trace.max_key()) : 0);
@@ -268,8 +269,8 @@ static int run(int argc, char** argv) {
             citron_config.max_sessions = std::max<std::size_t>(1, config.threads * policy.coroutines);
             citron_config.client.t_wait_ns = extra.citron_wait_us*1000;
             citron_config.client.lock_deadline_ns = std::max<std::uint64_t>(20000000,citron_config.client.t_wait_ns);
-            citron_config.client.leaf_starvation_ns = 2000000;
-            citron_config.no_wait = true;
+            citron_config.client.leaf_starvation_ns = extra.citron_starvation_us*1000;
+            citron_config.no_wait = !citron_native;
             auto execute_citron=[&](auto& locks) {
                 std::uint64_t ops_start=0;
                 policy.measurement_begin=[&]{
@@ -410,7 +411,7 @@ static int run(int argc, char** argv) {
     const bool paper=!policy.griffin_paper.empty();
     const auto workload_label=policy.griffin_paper.empty()?std::string(WorkloadTrace::name(config.kind)):
         "griffin-paper-"+policy.griffin_paper+"-"+std::to_string(policy.griffin_pause_ms)+"ms";
-    const auto cc_label=policy.griffin_ppl?"griffin-ppl":policy.bw_rescan?"bw-rescan":cc;
+    const auto cc_label=!options.citron_variant.empty()?options.citron_variant:policy.griffin_ppl?"griffin-ppl":policy.bw_rescan?"bw-rescan":cc;
     const bool griffin_lists=index_name=="griffin" &&
         policy.wait_policy==WaitPolicy::NoWait && policy.coordinator_host.empty() && !policy.txn_state_port;
     const auto griffin_diag=index_name=="griffin"?griffin.diagnostics():GriffinDiagnostics{};
@@ -425,7 +426,7 @@ static int run(int argc, char** argv) {
 
     if (measured && !csv) {
         const auto& m=stats.policy;
-        std::cout << "wait_policy=" << wait_policy_name(policy.wait_policy) << ",logical_started=" << m.logical_started
+        std::cout << "wait_policy=" << (citron_native?"bakery":wait_policy_name(policy.wait_policy)) << ",logical_started=" << m.logical_started
             << ",logical_unfinished=" << m.unfinished << ",retries=" << m.retries
             << ",successful_attempt_p99_ns=" << m.successful_attempt.p99_ns
             << ",logical_completion_p99_ns=" << m.logical_completion.p99_ns
@@ -452,7 +453,7 @@ static int run(int argc, char** argv) {
         for(const char* name:{"griffin_sync_work","griffin_sync_lag"})
             for(const char* field:{"count","total_ns","p50_ns","p95_ns","p99_ns","p999_ns","max_ns"})std::cout<<","<<name<<"_"<<field;
         std::cout << ",active_workers,workers_without_commit,worker_min_committed,worker_max_committed";
-        std::cout << ",citron_lock_calls,citron_grants,citron_aborts,citron_errors,citron_unlock_calls,citron_unlock_failures,citron_rdma_operations,citron_sessions,citron_shared_mapped_to_exclusive";
+        std::cout << ",citron_lock_calls,citron_grants,citron_aborts,citron_errors,citron_unlock_calls,citron_unlock_failures,citron_rdma_operations,citron_sessions,citron_shared_mapped_to_exclusive,citron_tickets,citron_queued,citron_ticket_wait_ns,citron_leaf_fallbacks,citron_notify_retries,citron_range_restarts,citron_starvation_us";
         std::cout << ",rolex_segments,rolex_leaves,rolex_live_keys,rolex_splits,rolex_removals,rolex_model_exact,rolex_model_corrected,rolex_model_fallbacks,rolex_arena_bytes,rolex_build_ns,rolex_mapping";
         std::cout << ",citron_tree_height,citron_final_height,citron_growth_levels,citron_key_shift,citron_k,citron_m,citron_wait_us,citron_lock_semantics,rolex_epsilon,rolex_segment_keys,rolex_arena_leaves,rolex_hugepages";
         std::cout << ",precision_lock_table,precision_lock_bytes,precision_plan_bytes,precision_state_bytes,precision_held_capacity_bytes,precision_latency,precision_statistics";
@@ -498,7 +499,7 @@ static int run(int argc, char** argv) {
         std::cout << ',' << rdma_diag.txn_wait_ns;
         if (measured) {
             const auto& m=stats.policy;
-            std::cout << ",2," << wait_policy_name(policy.wait_policy) << ',' << (compact_precision?"compact-precision-state":compact_exact?"compact-exact-state":compact_leaf?"compact-leaf-state":compact_hierarchy?"compact-hierarchy-state":compact_key?"compact-key-state":compact_record?"compact-record-state":policy.txn_state_port?"native-rdma-state":policy.coordinator_host.empty()?"native-local-state":"tcp-control+rdma-slots")
+            std::cout << ",2," << (citron_native?"bakery":wait_policy_name(policy.wait_policy)) << ',' << (compact_precision?"compact-precision-state":compact_exact?"compact-exact-state":compact_leaf?"compact-leaf-state":compact_hierarchy?"compact-hierarchy-state":compact_key?"compact-key-state":compact_record?"compact-record-state":policy.txn_state_port?"native-rdma-state":policy.coordinator_host.empty()?"native-local-state":"tcp-control+rdma-slots")
                 << ',' << m.logical_started << ',' << m.unfinished << ',' << m.logical_failed << ',' << m.retries << ',' << m.max_retries
                 << ',' << m.wound_aborts << ',' << m.deadline_aborts << ',' << m.retry_exhausted << ',' << m.completed_retries << ',' << m.unfinished_retries;
             for (const auto* q : {&m.successful_attempt,&m.logical_completion,&m.lock_wait,&m.lock_call,&m.release})
@@ -546,7 +547,10 @@ static int run(int argc, char** argv) {
                   << ',' << stats.policy.worker_min_committed << ',' << stats.policy.worker_max_committed;
         std::cout << ',' << citron_diag.lock_calls << ',' << citron_diag.lock_grants << ',' << citron_diag.lock_aborts
                   << ',' << citron_diag.lock_errors << ',' << citron_diag.unlock_calls << ',' << citron_diag.unlock_failures
-                  << ',' << citron_diag.rdma_operations << ',' << citron_diag.sessions << ',' << citron_diag.shared_mapped_to_exclusive;
+                  << ',' << citron_diag.rdma_operations << ',' << citron_diag.sessions << ',' << citron_diag.shared_mapped_to_exclusive
+                  << ',' << citron_diag.tickets << ',' << citron_diag.queued << ',' << citron_diag.ticket_ns
+                  << ',' << citron_diag.fallbacks << ',' << citron_diag.notify_retries << ',' << citron_diag.restarts
+                  << ',' << (citron_native?extra.citron_starvation_us:0);
         std::cout << ',' << rolex_diag.segments << ',' << rolex_diag.leaf_allocations << ',' << rolex_diag.live_keys
                   << ',' << rolex_diag.leaf_splits << ',' << rolex_diag.leaf_removals << ',' << rolex_diag.model_exact_pages
                   << ',' << rolex_diag.model_corrected_pages << ',' << rolex_diag.model_fallbacks << ',' << rolex_diag.arena_bytes
@@ -554,7 +558,7 @@ static int run(int argc, char** argv) {
         const bool citron_run=cc=="citron" || cc=="rdma-citron";
         std::cout << ',' << citron_height << ',' << citron_final_height << ',' << (citron_final_height-citron_height) << ',' << citron_key_shift
                   << ',' << (citron_run?extra.citron_k:0) << ',' << (citron_run?extra.citron_m:0)
-                  << ',' << (citron_run?extra.citron_wait_us:0) << ',' << (citron_stream?"local-stream-u63-exclusive-S-as-X":citron_run?"exclusive-range-S-as-X":"none")
+                  << ',' << (citron_run?extra.citron_wait_us:0) << ',' << (citron_native?"local-bakery-u63-exclusive-S-as-X":citron_stream?"local-stream-u63-exclusive-S-as-X":citron_run?"exclusive-range-S-as-X":"none")
                   << ',' << (index_name=="rolex"?extra.rolex_epsilon:0) << ',' << (index_name=="rolex"?extra.rolex_segment_keys:0)
                   << ',' << (index_name=="rolex"?extra.rolex_arena_leaves:0) << ',' << (index_name=="rolex"?extra.rolex_hugepages:0);
         std::cout << ',' << (cc=="precision-lock"?(compact_precision?"compact":"generic"):"not-applicable")
@@ -625,12 +629,15 @@ static int run(int argc, char** argv) {
             <<",griffin_sync_lag_p99_ns="<<griffin_diag.sync_lag.p99_ns<<"\n";
         std::cout << "index_sync_pending_aborts=" << stats.policy.index_pending_aborts << "\n";
         if (cc == "citron" || cc == "rdma-citron")
-            std::cout << "citron_path=" << (citron_stream?"local-stream-u63-exclusive-S-as-X":"legacy") << ",citron_tree_height=" << citron_height << ",citron_final_height=" << citron_final_height << ",citron_key_shift=" << citron_key_shift << ",citron_lock_calls=" << citron_diag.lock_calls
+            std::cout << "citron_path=" << (citron_native?"local-bakery-u63-exclusive-S-as-X":citron_stream?"local-stream-u63-exclusive-S-as-X":"legacy") << ",citron_tree_height=" << citron_height << ",citron_final_height=" << citron_final_height << ",citron_key_shift=" << citron_key_shift << ",citron_lock_calls=" << citron_diag.lock_calls
                       << ",citron_grants=" << citron_diag.lock_grants
                       << ",citron_aborts=" << citron_diag.lock_aborts
                       << ",citron_errors=" << citron_diag.lock_errors
                       << ",citron_unlock_failures=" << citron_diag.unlock_failures
                       << ",citron_rdma_operations=" << citron_diag.rdma_operations
+                      << ",citron_tickets=" << citron_diag.tickets << ",citron_queued=" << citron_diag.queued
+                      << ",citron_ticket_wait_ns=" << citron_diag.ticket_ns << ",citron_leaf_fallbacks=" << citron_diag.fallbacks
+                      << ",citron_notify_retries=" << citron_diag.notify_retries << ",citron_range_restarts=" << citron_diag.restarts
                       << ",citron_sessions=" << citron_diag.sessions << "\n";
         if (index_name == "rolex")
             std::cout << "rolex_segments=" << rolex_diag.segments

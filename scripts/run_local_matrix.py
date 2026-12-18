@@ -18,7 +18,7 @@ from pathlib import Path
 import subprocess
 
 LOCAL_PROTOCOLS = (
-    "citron",
+    "citron", "citron-native", "citron-no-wait",
     "lomet-krl",
     "graefe-modes",
     "precision-lock",
@@ -186,7 +186,11 @@ def cases(args: argparse.Namespace):
                 for protocol in args.protocols:
                     widths = args.buckets if protocol == "hierarchical" else (args.default_bucket,)
                     protocol_policies = ("protocol-default",) if protocol == "none" else policies
-                    if protocol == "citron":
+                    if protocol == "citron-native":
+                        if workload != "ycsb-e":
+                            raise SystemExit("Citron native requires YCSB-E")
+                        protocol_policies = ("bakery",)
+                    if protocol in ("citron", "citron-no-wait"):
                         if workload != "ycsb-e" or "no-wait" not in policies:
                             raise SystemExit("Citron requires YCSB-E and no-wait")
                         protocol_policies = ("no-wait",)
@@ -356,9 +360,9 @@ def main() -> int:
         "request_distribution": args.request_distribution,
         "case_count": len(plan),
     }
-    if "citron" in args.protocols:
+    if any(p.startswith("citron") for p in args.protocols):
         resolved["citron"] = {name: defaults.get(name, fallback) for name, fallback in (
-            ("citron_tree_height", 11), ("citron_k", 2), ("citron_m", 4), ("citron_wait_us", 15))}
+            ("citron_tree_height", 11), ("citron_k", 2), ("citron_m", 4), ("citron_wait_us", 15), ("citron_starvation_us", 2000))}
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     campaign_path = log_dir / "campaign.json"
     campaign = {
@@ -412,13 +416,16 @@ def main() -> int:
             "--duration", str(args.duration), "--warmup", str(args.warmup), "--format", "csv",
             "--execution-mode", "threads", "--coroutines", "1",
         ]
-        if case["cc"] == "citron":
+        if case["cc"].startswith("citron"):
             command += ["--citron-tree-height", str(defaults.get("citron_tree_height", 11)),
+                        "--citron-starvation-us", str(defaults.get("citron_starvation_us", 2000)),
                         "--citron-wait-us", str(defaults.get("citron_wait_us", 15)),
                         "--citron-k", str(defaults.get("citron_k", 2)),
                         "--citron-m", str(defaults.get("citron_m", 4))]
         if case["cc"] != "none":
-            command += ["--wait-policy", case["wait_policy"], "--max-attempts", str(args.max_attempts),
+            if case["cc"] != "citron-native":
+                command += ["--wait-policy", case["wait_policy"]]
+            command += ["--max-attempts", str(args.max_attempts),
                         "--wait-timeout-ms", str(args.wait_timeout_ms), "--lock-budget", str(args.lock_budget)]
         if case["cc"] in ("next-key", "gap-lock", "prior-key", "aries-kvl", "lomet-krl", "graefe-modes"):
             command += ["--key-lock-table", args.key_lock_table]

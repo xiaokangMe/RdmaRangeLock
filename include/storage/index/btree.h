@@ -8,6 +8,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
+#include <stdexcept>
 #include <vector>
 
 #include "common/range.h"
@@ -129,6 +130,9 @@ public:
     virtual void finish_thread() noexcept {}
     virtual void prepare_write_capacity(std::size_t) {}
     virtual bool healthy() const { return true; }
+    virtual void scan_count_into(idx_key_t, std::size_t, std::vector<KeyValue>&) const {
+        throw std::logic_error("index does not support count scans");
+    }
     virtual void scan_range_into(const KeyRangeEnt& range, std::vector<KeyValue>& out) const {
         out = scan_range(range);
     }

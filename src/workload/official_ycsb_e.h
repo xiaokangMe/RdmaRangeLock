@@ -24,5 +24,5 @@ void generate_official_ycsb_e(
     const std::vector<idx_key_t>& initial_physical_keys,
     const std::set<idx_key_t>& inserted_physical_keys,
     const std::set<idx_key_t>& committed_logical_keys,
-    std::size_t transaction_number, std::size_t& max_key);
+    std::size_t transaction_number, std::size_t& max_key, bool count_scan=false);
 }  // namespace rrl::workload_detail

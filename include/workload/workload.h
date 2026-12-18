@@ -134,7 +134,10 @@ inline std::size_t workload_bucket_width(const WorkloadConfig& c) {
 }
 
 struct Operation { OperationKind kind{OperationKind::Read}; idx_key_t key{0}; idx_key_t end_key{0}; uint64_t value{0}; };
-struct TransactionTrace { txnid_t txn_id{0}; std::vector<Operation> operations; };
+struct TransactionTrace { txnid_t txn_id{0}; std::vector<Operation> operations;
+    // Single-operation stream only. Zero selects explicit key bounds.
+    std::size_t scan_count{0};
+};
 
 class WorkloadTrace {
 public:
@@ -157,7 +160,7 @@ private:
 // the caller reports that the transaction committed.
 class OfficialYcsbEStream {
 public:
-    explicit OfficialYcsbEStream(const WorkloadConfig&, std::size_t worker_count);
+    explicit OfficialYcsbEStream(const WorkloadConfig&, std::size_t worker_count, bool count_scan=false);
     ~OfficialYcsbEStream();
     OfficialYcsbEStream(OfficialYcsbEStream&&) noexcept;
     OfficialYcsbEStream& operator=(OfficialYcsbEStream&&) noexcept;

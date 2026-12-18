@@ -339,14 +339,14 @@ struct Session {
         }
         return true;
     }
-    bool scan(U i,U first,U last,const KeyRangeEnt& r,std::vector<KeyValue>& rows){
+    bool scan(U i,U first,U last,const KeyRangeEnt& r,std::vector<KeyValue>& rows,U limit){
         if(!refresh(i)) return false;
         auto& c=models[i];
         U end=locate(i,last)+1;
         U j=locate(i,std::max(first,lows[i]));
         if(j) --j; // Figure 6: also cover the preceding trained leaf and its SLT.
         for(;j<end;){
-            U n=std::min<U>(128,end-j);
+            U n=std::min<U>({128,end-j,limit-rows.size()});
             std::vector<Page> pages;
             std::vector<U> before(n),after(n);
             read(c.lt+8*j,before.data(),8*n);
@@ -362,6 +362,7 @@ struct Session {
                 for(U k=0;k<l.size;++k) if(r.contains(l.keys[k])){
                     rows.push_back({l.keys[k],nullptr});
                     values.push_back(l.values[k]);
+                    if(rows.size()==limit) return true;
                 }
             }
             j+=n;
@@ -519,18 +520,24 @@ RC RolexRdmaIndex::apply_batch(const std::vector<IndexMutation>& m){
     return insert(m.front().key,const_cast<U*>(m.front().value));
 }
 void RolexRdmaIndex::scan_range_into(const KeyRangeEnt& r,std::vector<KeyValue>& out)const{
+    scan_limited(r,SIZE_MAX,out);
+}
+void RolexRdmaIndex::scan_count_into(rrl::idx_key_t start,std::size_t count,std::vector<KeyValue>& out)const{
+    scan_limited(KeyRangeEnt::from_left(start),count,out);
+}
+void RolexRdmaIndex::scan_limited(const KeyRangeEnt& r,std::size_t limit,std::vector<KeyValue>& out)const{
     out.clear();
-    if(r.empty()) return;
+    if(!limit || r.empty()) return;
     auto& s=impl_->session();
     s.values.clear();
     U first=r.has_start?r.StartKey:0,last=r.has_end?r.EndKey:UINT64_MAX;
     U end=s.segment(last);
-    for(U i=s.segment(first);i<=end;++i){
+    for(U i=s.segment(first);i<=end && out.size()<limit;++i){
         U keep=out.size();
         impl_->retry([&]{
             out.resize(keep);
             s.values.resize(keep);
-            return s.scan(i,first,last,r,out);
+            return s.scan(i,first,last,r,out,limit);
         });
     }
     for(U j=0;j<out.size();++j) out[j].value=&s.values[j];

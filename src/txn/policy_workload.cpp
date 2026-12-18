@@ -389,6 +389,18 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                     ++s.operations;
                     if(op.kind==OperationKind::RangeRead) {
                         ++s.range_reads;
+                        if(txn.scan_count) {
+                            if(cfg.protocol!=PolicyProtocol::None || txn.operations.size()!=1)
+                                throw std::logic_error("count scan requires a single unlocked operation");
+                            auto& rows=scans[worker];
+                            const auto begin=Clock::now();
+                            index.scan_count_into(op.key,txn.scan_count,rows);
+                            s.tree_access_ns+=ns(Clock::now()-begin);
+                            ++s.scan_calls;
+                            s.rows_scanned+=rows.size();
+                            for(const auto& row:rows)account_value(row.key,static_cast<const std::uint64_t*>(row.value));
+                            continue;
+                        }
                         if(op.end_key<=op.key)continue;
                         const auto range=KeyRangeEnt::half_open(op.key,op.end_key);
                         // Eswaran1976 section 3, single-key-interval language.

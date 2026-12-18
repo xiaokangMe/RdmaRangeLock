@@ -111,7 +111,7 @@ void generate_official_ycsb_e(
     const std::vector<idx_key_t>& initial_physical_keys,
     const std::set<idx_key_t>& inserted_physical_keys,
     const std::set<idx_key_t>& committed_logical_keys,
-    std::size_t transaction_number, std::size_t& max_key) {
+    std::size_t transaction_number, std::size_t& max_key, bool count_scan) {
     std::bernoulli_distribution scan_request(config.scan_proportion);
     std::uniform_int_distribution<std::size_t> scan_length(1, config.range_length);
     transaction.operations.reserve(1);
@@ -140,6 +140,12 @@ void generate_official_ycsb_e(
             return;
         }
 
+        if (count_scan) {
+            operation.kind = OperationKind::RangeRead;
+            transaction.scan_count = scan_length(random);
+            transaction.operations.push_back(operation);
+            return;
+        }
         auto base = std::lower_bound(initial_physical_keys.begin(),
                                      initial_physical_keys.end(), operation.key);
         auto inserted = inserted_physical_keys.lower_bound(operation.key);
@@ -249,6 +255,7 @@ struct OfficialYcsbEStream::Impl {
     workload_detail::OfficialYcsbEKeyChooser chooser;
     std::vector<idx_key_t> initial_keys;
     std::set<idx_key_t> inserted_keys;
+    bool count_scan = false;
     StreamKeysMutex keys_mutex;
     std::atomic<txnid_t> next_txn_id;
     const std::size_t worker_count;
@@ -260,8 +267,8 @@ struct OfficialYcsbEStream::Impl {
     std::unordered_map<txnid_t, PendingInsert> pending_inserts;
 };
 
-OfficialYcsbEStream::OfficialYcsbEStream(const WorkloadConfig& config,std::size_t worker_count)
-    : impl_(std::make_unique<Impl>(config,worker_count)) {}
+OfficialYcsbEStream::OfficialYcsbEStream(const WorkloadConfig& config,std::size_t worker_count,bool count_scan)
+    : impl_(std::make_unique<Impl>(config,worker_count)) { impl_->count_scan=count_scan; }
 OfficialYcsbEStream::~OfficialYcsbEStream() = default;
 OfficialYcsbEStream::OfficialYcsbEStream(OfficialYcsbEStream&&) noexcept = default;
 OfficialYcsbEStream& OfficialYcsbEStream::operator=(OfficialYcsbEStream&&) noexcept = default;
@@ -282,7 +289,7 @@ bool OfficialYcsbEStream::next(std::size_t worker,TransactionTrace& transaction,
             transaction,state.config,random,state.chooser,
             state.next_insert_key,state.acknowledged_max,state.initial_keys,
             state.inserted_keys,state.committed_logical_keys,
-            static_cast<std::size_t>(transaction.txn_id),max_key);
+            static_cast<std::size_t>(transaction.txn_id),max_key,state.count_scan);
     }
     if(transaction.operations.front().kind!=OperationKind::Insert)return true;
 

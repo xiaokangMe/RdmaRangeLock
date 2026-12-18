@@ -180,8 +180,15 @@ public:
         return found;
     }
     void scan_range_into(const KeyRangeEnt& r, std::vector<KeyValue>& rows) const override {
+        scan(r,INT_MAX,rows);
+    }
+    void scan_count_into(idx_key_t start,size_t count,std::vector<KeyValue>& rows) const override {
+        if(count>INT_MAX) throw std::length_error("ROLEX scan exceeds native int limit");
+        scan(KeyRangeEnt::from_left(start),static_cast<int>(count),rows);
+    }
+    void scan(const KeyRangeEnt& r,int limit,std::vector<KeyValue>& rows) const {
         rows.clear();
-        if (r.empty()) return;
+        if (!limit || r.empty()) return;
         auto start = r.has_start ? r.StartKey : 0;
         if (start==UINT64_MAX) return;
         if (r.has_start && r.start_bound==Bound::Open) ++start;
@@ -190,9 +197,9 @@ public:
         Output output{rows,values,r};
         const auto first = tree->segment(start);
         const auto last = r.has_end ? tree->segment(r.EndKey) : tree->segments()-1;
-        for (auto i=first; i<=last && !output.done; ++i) {
+        for (auto i=first; i<=last && output.size()<static_cast<size_t>(limit); ++i) {
             SegmentSlots::Read guard(slots, i);
-            tree->scan_segment(i, i==first ? start : 0, INT_MAX, output);
+            tree->scan_segment(i, i==first ? start : 0, limit, output);
         }
         for (size_t i=0;i<rows.size();++i) rows[i].value=&values[i];
     }

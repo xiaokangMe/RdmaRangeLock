@@ -28,6 +28,8 @@ public:
     rrl::RC erase(rrl::idx_key_t) override;
     bool lookup(rrl::idx_key_t, void*&) const override;
     std::vector<rrl::KeyValue> scan_range(const rrl::KeyRangeEnt&) const override;
+    void scan_count_into(rrl::idx_key_t, std::size_t, std::vector<rrl::KeyValue>&) const override;
+    void scan_limited(const rrl::KeyRangeEnt&, std::size_t, std::vector<rrl::KeyValue>&) const;
     void scan_range_into(const rrl::KeyRangeEnt&, std::vector<rrl::KeyValue>&) const override;
     std::size_t size() const override;
     bool preloaded() const override { return true; }

@@ -1,5 +1,6 @@
 #include "system/standalone/workload_runner.h"
 #include "txn/workload.h"
+#include <cstdlib>
 #include "concurrency_control/lock_manager/stream_key_locks.h"
 #include "system/standalone/kvl_adapter.h"
 #include "txn/record_workload.h"
@@ -71,9 +72,14 @@ static int run(int argc, char** argv) {
         throw std::invalid_argument("Deneva duplicate Insert currently requires local v2; use explicit legacy-upsert for other backends");
     auto trace = policy.griffin_paper.empty()?WorkloadTrace::generate(config):
         WorkloadTrace::from_transactions(config,std::vector<TransactionTrace>(config.threads,TransactionTrace{0,{Operation{}}}));
+    const bool native_count_scan=index_name=="rolex-upstream" || index_name=="rolex-one-sided";
+    const char* fraction=std::getenv("RRL_YCSBE_SCAN_1_64");
+    const char* scan_semantics=fraction && std::string(fraction)=="1" ? "one-64th-space" :
+        native_count_scan ? "start-key-record-count" : "sorted-key-count-limited";
     std::unique_ptr<OfficialYcsbEStream> official_stream;
     if(measured && official_ycsb_e(config.kind))
-        official_stream=std::make_unique<OfficialYcsbEStream>(config,config.threads*policy.coroutines);
+        official_stream=std::make_unique<OfficialYcsbEStream>(config,config.threads*policy.coroutines,
+            native_count_scan);
     policy.official_ycsb_e_stream=official_stream.get();
     const bool deneva_single =
         cc == "deneva-single-range-lock" ||
@@ -519,7 +525,7 @@ static int run(int argc, char** argv) {
                   << ',' << config.transaction_count << ',' << workload_operations_per_transaction(config)
                   << ',' << config.range_length << ',' << config.seed << ',' << config.ycsb_unique_keys
                   << ',' << (paper?"uniform-40bit":ycsb?WorkloadTrace::key_distribution(config):"not-applicable")
-                  << ',' << (policy.griffin_paper=="ppl-heavy"?"one-64th-space":paper?"quarter-space-limit-100":official_ycsb_e(config.kind)?"sorted-key-count-limited":is_ycsb_e(config.kind)?"fixed-key-width-clipped":"not-applicable")
+                  << ',' << (policy.griffin_paper=="ppl-heavy"?"one-64th-space":paper?"quarter-space-limit-100":official_ycsb_e(config.kind)?scan_semantics:is_ycsb_e(config.kind)?"fixed-key-width-clipped":"not-applicable")
                   << ',' << (paper?"uniform":config.request_distribution) << ',' << config.hotspot_data_fraction << ',' << config.hotspot_opn_fraction
                   << ',' << (paper?"uniform-40bit":deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ',' << workload_key_scale(config) << ',' << index->size()
                   << ',' << (paper?"griffin-paper-stream":official_stream ? "generated-stream" : "finite-trace") << ',' << stats.late_commits << ',' << stats.late_aborts;

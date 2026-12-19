@@ -114,7 +114,36 @@ void double_row_conflict() {
     require(index.validate(), "double validate");
 }
 
+void double_metrics() {
+    for (auto policy : {WaitPolicy::NoWait, WaitPolicy::WaitDie, WaitPolicy::WoundWait}) {
+        Index index(8, Isolation::ReadCommitted, policy, std::chrono::milliseconds(1),
+                    Granularity::Double);
+        index.load({{10,1,1},{20,2,2},{30,3,3}});
+        auto writer=index.begin(20);
+        require(index.insert(*writer,{25,4,4})==Status::Ok,"metrics insert");
+        auto reader=index.begin(10);
+        std::vector<Entry> rows;
+        auto before=index.metrics();
+        require(index.scan(*reader,10,40,rows)==Status::Conflict,"partial scan");
+        auto after=index.metrics();
+        require(after.row_s_acquires-before.row_s_acquires==2 &&
+                after.key_acquires-before.key_acquires==2 &&
+                after.row_conflicts-before.row_conflicts==1,"partial lock metrics");
+        require(index.wounded(*writer)==(policy==WaitPolicy::WoundWait),"wound policy");
+        require(index.abort(*reader)==Status::Ok && index.abort(*writer)==Status::Ok,"cleanup");
+        auto tx=index.begin();
+        before=index.metrics();
+        for(int pass=0;pass<2;++pass)
+            require(index.scan(*tx,0,40,rows)==Status::Ok && rows.size()==3,"repeat scan");
+        after=index.metrics();
+        require(after.row_s_acquires-before.row_s_acquires==3 &&
+                after.key_acquires-before.key_acquires==3,"no double counting");
+        require(index.commit(*tx)==Status::Ok && index.validate(),"metrics complete");
+    }
+}
+
 int main() {
+    double_metrics();
     {
         // Single-thread load, cross-leaf cursor walk, duplicate keys.
         Index index(8);

@@ -139,8 +139,9 @@ void figure1_modes_and_eof() {
     }
     // A negative Fetch really does lock EOF, and inserts must trip on it.
     Index end(8,false,100ms);end.load({{10,1,1}});
-    auto reader=end.begin();require(end.fetch(*reader,20,Start::Equal,row)==Status::NotFound,"negative EOF lookup");
-    auto writer=end.begin();require(end.insert(*writer,{20,2,2})==Status::Timeout,"EOF S blocks insertion at end");
+    // Wait-Die only lets an older requester wait for a younger holder.
+    auto writer=end.begin();auto reader=end.begin();require(end.fetch(*reader,20,Start::Equal,row)==Status::NotFound,"negative EOF lookup");
+    require(end.insert(*writer,{20,2,2})==Status::Timeout,"EOF S blocks insertion at end");
     ok(end.abort(*writer));ok(end.commit(*reader));
     auto after=end.begin();ok(end.insert(*after,{20,2,2}));ok(end.commit(*after));
 }
@@ -157,9 +158,9 @@ void compatible_inserters() {
 
 void replication_interleaving() {
     Index index(8,false,150ms);index.load({{10,1,1},{50,5,5}});
-    auto t1=index.begin();Entry row;ok(index.fetch(*t1,20,Start::GreaterEqual,row));
+    auto t2=index.begin();auto t1=index.begin();Entry row;ok(index.fetch(*t1,20,Start::GreaterEqual,row));
     ok(index.insert(*t1,{30,3,3}));require(index.held_key(*t1,30)==LockMode::X,"replicate S successor to X inserted value");
-    auto t2=index.begin();Signal waiting;
+    Signal waiting;
     index.set_observer([&](const Event& e){if(e.txn==t2->id() && e.phase==Phase::ReleaseForWait && e.key==30){require(e.page_latches==0,"wait retains no latch");waiting.set();}});
     auto action=std::async(std::launch::async,[&]{return index.insert(*t2,{25,2,2});});
     waiting.wait();require(action.wait_for(20ms)==std::future_status::timeout,"replicated lock blocks insertion behind own new boundary");
@@ -171,8 +172,8 @@ void figure4_reposition() {
     // first, then waits on 30 in the second leaf. While waiting, writer puts
     // 25 in the first leaf without changing the page that contained 30.
     Index index(4,false);index.load({{10,1,1},{30,3,3},{50,5,5},{70,7,7}});
-    auto writer=index.begin();ok(index.insert(*writer,{30,30,30}));
-    auto reader=index.begin();Signal waiting;std::atomic<unsigned> revalidated{0};
+    auto reader=index.begin();auto writer=index.begin();ok(index.insert(*writer,{30,30,30}));
+    Signal waiting;std::atomic<unsigned> revalidated{0};
     index.set_observer([&](const Event& e){
         if(e.txn==reader->id() && e.phase==Phase::ReleaseForWait && e.key==30)waiting.set();
         if(e.txn==reader->id() && e.phase==Phase::Revalidate)++revalidated;
@@ -200,8 +201,8 @@ void revalidation_reuses_unchanged_ancestor_path() {
     idx_key_t target=0;
     for(const auto& item:page_by_key)if(page_sizes[item.second]<=5){target=item.first;break;}
     require(target!=0,"find a nonfull leaf with room for two duplicate RIDs");
-    auto owner=index.begin();ok(index.insert(*owner,{target,9000,9000}));
-    auto reader=index.begin();Signal waiting;std::atomic<unsigned> restarted_at_parent{0};
+    auto reader=index.begin();auto owner=index.begin();ok(index.insert(*owner,{target,9000,9000}));
+    Signal waiting;std::atomic<unsigned> restarted_at_parent{0};
     index.set_observer([&](const Event& e){
         if(e.txn==reader->id() && e.phase==Phase::ReleaseForWait && e.key==target)waiting.set();
         if(e.txn==reader->id() && e.phase==Phase::SearchRestart)++restarted_at_parent;
@@ -216,9 +217,9 @@ void revalidation_reuses_unchanged_ancestor_path() {
 
 void delete_wait_and_abort() {
     Index index(4,true);index.load({{10,1,1},{30,3,3},{50,5,5},{70,7,7}});
-    auto deleter=index.begin();ok(index.erase(*deleter,10,1));
+    auto reader=index.begin();auto deleter=index.begin();ok(index.erase(*deleter,10,1));
     require(index.held_key(*deleter,30)==LockMode::X,"Delete X-locks next value until termination");
-    auto reader=index.begin();Signal waiting;
+    Signal waiting;
     index.set_observer([&](const Event& e){if(e.txn==reader->id() && e.phase==Phase::ReleaseForWait && e.key==30)waiting.set();});
     Entry row;auto future=std::async(std::launch::async,[&]{return index.fetch(*reader,10,Start::GreaterEqual,row);});
     waiting.wait();ok(index.abort(*deleter));ok(future.get());require(row.key==10,"reader sees restored deletion after undo/reposition");
@@ -245,8 +246,8 @@ void deadlock_and_timeout() {
     const auto cycle=index.erase(*t2,10,1);
     require(cycle==Status::Deadlock,"detect lock conversion cycle without page latch deadlock");
     ok(index.abort(*t2));ok(f.get());ok(index.abort(*t1));require(index.validate(),"deadlock rollback");
-    auto holding=index.begin();ok(index.fetch(*holding,30,Start::Equal,row));
-    auto blocked=index.begin();require(index.erase(*blocked,30,3)==Status::Timeout,"bounded lock wait");
+    auto blocked=index.begin();auto holding=index.begin();ok(index.fetch(*holding,30,Start::Equal,row));
+    require(index.erase(*blocked,30,3)==Status::Timeout,"bounded lock wait");
     ok(index.abort(*blocked));ok(index.commit(*holding));
 }
 

@@ -89,41 +89,31 @@ inline idx_key_t ycsb_hash_key(idx_key_t value) {
 // Convert the hash used in "user" + decimal-key names into its exact
 // lexicographic rank. The B+ tree stores unsigned integers, while YCSB scans
 // string keys in lexical order.
-inline idx_key_t ycsb_string_order_key(idx_key_t logical_key) {
-    const idx_key_t hashed = ycsb_hash_key(logical_key);
-    const idx_key_t limit = (1ULL << 63) - 1;
-    const auto count_prefix = [limit](idx_key_t prefix) {
-        if (prefix == 0) return idx_key_t{1};
-        idx_key_t total = 0;
-        idx_key_t lower = prefix;
-        idx_key_t scale = 1;
-        for (;;) {
-            idx_key_t upper = limit;
-            const idx_key_t limit_plus_one = limit + 1;
-            if (prefix + 1 <= limit_plus_one / scale)
-                upper = (prefix + 1) * scale - 1;
-            if (lower > limit) break;
-            total += upper - lower + 1;
-            if (lower > limit / 10 || scale > limit / 10) break;
-            lower *= 10;
-            scale *= 10;
-        }
-        return total;
-    };
-
-    const std::string text = std::to_string(hashed);
-    idx_key_t order = 0;
+namespace workload_detail {
+// Count decimal strings preceding a user key in the domain [0, 2^63).
+// For a d-digit sibling prefix, suffixes shorter than 19-d all fit.
+// Only the final level needs clipping against the exclusive upper bound.
+inline idx_key_t decimal_key_rank(idx_key_t hashed) {
+    if (!hashed) return 0;
+    constexpr idx_key_t end = idx_key_t{1} << 63;
+    const auto text = std::to_string(hashed);
+    idx_key_t scale = 1000000000000000000ULL;
+    idx_key_t order = text.size(); // zero plus all proper nonempty prefixes
     idx_key_t prefix = 0;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const auto digit = static_cast<unsigned>(text[i] - '0');
-        const unsigned first_digit = i == 0 ? 1 : 0;
-        if (i == 0 && digit != 0) order += count_prefix(0);
-        for (unsigned candidate = first_digit; candidate < digit; ++candidate)
-            order += count_prefix(prefix * 10 + candidate);
-        prefix = prefix * 10 + digit;
-        if (i + 1 < text.size()) ++order;
+    for (std::size_t i = 0; i < text.size(); ++i, scale /= 10) {
+        const idx_key_t first = prefix * 10 + (i == 0);
+        prefix = prefix * 10 + (text[i] - '0');
+        order += (prefix - first) * ((scale - 1) / 9);
+        const auto lower = first * scale;
+        const auto upper = prefix * scale;
+        if (lower < end) order += (upper < end ? upper : end) - lower;
     }
     return order;
+}
+} // namespace workload_detail
+
+inline idx_key_t ycsb_string_order_key(idx_key_t logical_key) {
+    return workload_detail::decimal_key_rank(ycsb_hash_key(logical_key));
 }
 inline idx_key_t workload_seed_key(const WorkloadConfig& c, std::size_t rank) {
     if (official_ycsb_e(c)) return ycsb_string_order_key(rank);
@@ -160,7 +150,7 @@ private:
 // the caller reports that the transaction committed.
 class OfficialYcsbEStream {
 public:
-    explicit OfficialYcsbEStream(const WorkloadConfig&, std::size_t worker_count, bool count_scan=false);
+    explicit OfficialYcsbEStream(const WorkloadConfig&, std::size_t worker_count, bool count_scan=false, bool spin_keys=false);
     ~OfficialYcsbEStream();
     OfficialYcsbEStream(OfficialYcsbEStream&&) noexcept;
     OfficialYcsbEStream& operator=(OfficialYcsbEStream&&) noexcept;

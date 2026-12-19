@@ -595,3 +595,8 @@ if(RRL_ROLEX_UPSTREAM)
   target_compile_definitions(rrl_system_disaggregated PRIVATE RRL_ROLEX_UPSTREAM)
   target_link_libraries(rrl_system_disaggregated PUBLIC rrl_rolex_upstream)
 endif()
+
+add_executable(rrl_local_phantom_test test/local_phantom_test.cpp)
+target_link_libraries(rrl_local_phantom_test PRIVATE rrl_txn rrl_leaf_range_kvl)
+add_test(NAME rrl_local_phantom_test COMMAND rrl_local_phantom_test)
+set_tests_properties(rrl_local_phantom_test PROPERTIES TIMEOUT 45)

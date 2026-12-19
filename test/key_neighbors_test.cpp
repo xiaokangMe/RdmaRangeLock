@@ -32,6 +32,29 @@ template<class Tree> void check_tree() {
         CHECK(keys==want);
     }
 }
-int main(){try{check_tree<BTreeSingle>();check_tree<BTreeLatch>();
+static void check_duplicates(){
+    for(auto order:{4u,128u}){
+        BTreeLatch tree;CHECK(tree.init(order)==RCOK);
+        std::map<idx_key_t,uint64_t> keys;
+        std::mt19937_64 gen(101);
+        for(unsigned i=0;i<2048;++i){
+            const idx_key_t k=i%5==0?128:i%31==0?UINT64_MAX:2*(gen()%128);
+            CHECK(tree.insert_duplicate(k,&keys[k])==RCOK);
+        }
+        for(idx_key_t k=0;k<260;++k){
+            IndexKeyNeighbors got;CHECK(tree.key_neighbors(k,got));
+            auto lo=keys.lower_bound(k),hi=keys.upper_bound(k);
+            CHECK(got.present==(lo!=hi));
+            CHECK(got.has_predecessor==(lo!=keys.begin()));
+            CHECK(got.has_successor==(hi!=keys.end()));
+            if(got.has_predecessor)CHECK(got.predecessor==std::prev(lo)->first);
+            if(got.has_successor)CHECK(got.successor==hi->first);
+        }
+        IndexKeyNeighbors last;
+        CHECK(tree.key_neighbors(UINT64_MAX,last) && last.present && !last.has_successor);
+        CHECK(tree.validate());
+    }
+}
+int main(){try{check_duplicates();check_tree<BTreeSingle>();check_tree<BTreeLatch>();
     std::cout<<"Neighbor metadata: empty, cross-leaf, splits, physical deletion, uint64 bounds OK\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

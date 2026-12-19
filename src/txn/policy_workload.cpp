@@ -138,6 +138,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
     // complete(), so store published values in per-worker stable storage.
     const bool retain_values=cfg.official_ycsb_e_stream && (dynamic_cast<BTreeLatch*>(&index) || dynamic_cast<BTreeGriffin*>(&index));
     std::vector<std::deque<std::uint64_t>> values(retain_values ? count : 0);
+    auto* composite_tree=cfg.official_ycsb_e_stream && cfg.named_fast_locks &&
+        (cfg.protocol==PolicyProtocol::LometKrl || cfg.protocol==PolicyProtocol::GraefeModes) &&
+        dynamic_cast<StreamKeyLocks*>(&physical) ? dynamic_cast<BTreeLatch*>(&index) : nullptr;
     const bool classic=kvl || cfg.protocol==PolicyProtocol::Gap || cfg.protocol==PolicyProtocol::NextKey ||
         cfg.protocol==PolicyProtocol::PriorKey || cfg.protocol==PolicyProtocol::LometKrl ||
         cfg.protocol==PolicyProtocol::GraefeModes;
@@ -292,13 +295,14 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                     if(rc!=RCOK){outcome=TxnResult::Error;return false;}
                     return true;
                 };
-                auto acquire_batch=[&](LockMode mode,const std::vector<KeyRangeEnt>& ranges,LockKind kind) {
+                auto acquire_batch=[&](LockMode mode,const std::vector<KeyRangeEnt>& ranges,LockKind kind,
+                                       bool leading_gap=false) {
                     if(ranges.empty())return true;
                     if(Clock::now()>=deadline){outcome=TxnResult::Deadline;return false;}
                     const auto began=Clock::now();
                     if(nc || lc) {
                         s.lock_acquires+=ranges.size();
-                        const auto r=nc ? nc->acquire_batch(id,mode,ranges,kind) : lc->acquire_batch(id,mode,ranges,kind);
+                        const auto r=nc ? nc->acquire_batch(id,mode,ranges,kind) : lc->acquire_batch(id,mode,ranges,kind,leading_gap);
                         if(nc)touched=nc->has_physical_locks();
                         else if(lc)touched=lc->has_physical_locks();
                         if(nc && nc->last_lock_result()==AbortCapacity)++s.lock_capacity_aborts;
@@ -314,6 +318,16 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 };
                 auto acquire_key_plan=[&]() {
                     auto& plan=key_plans[worker];auto& ranges=record_requests[worker];
+                    if(composite_tree && lc && cfg.wait_policy==WaitPolicy::NoWait &&
+                       plan.size()>1 && plan.front().mode==LockMode::GraefeNS) {
+                        ranges.clear();
+                        for(const auto& r:plan) {
+                            if(!ranges.empty() && r.mode!=LockMode::GraefeS)
+                                throw std::logic_error("unexpected Graefe scan mode");
+                            ranges.push_back(r.range);
+                        }
+                        return acquire_batch(LockMode::GraefeS,ranges,LockKind::GraefeKeyRange,true);
+                    }
                     for(std::size_t first=0;first<plan.size();) {
                         if(plan[first].instant) {
                             // Lomet insert/delete checks: grant, observe, release.
@@ -415,10 +429,36 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                 ++s.observe_calls;
                                 return detail::observe_keys(index,op,observed,true,&s.tree_access_ns);
                             };
-                            const bool named_protocol=kvl || cfg.protocol==PolicyProtocol::LometKrl ||
+                            if(kvl || composite_tree) {
+                                // Protect the observed names as one batch, then read the
+                                // values under S locks. Retry on any change to the set
+                                // of distinct names or its right boundary, including EOF.
+                                ++s.observe_calls;
+                                const auto start=Clock::now();
+                                const bool planned=detail::observe_kvl_scan(index,range,before,nullptr,composite_tree);
+                                s.tree_access_ns+=ns(Clock::now()-start);
+                                if(!planned){outcome=TxnResult::Conflict;break;}
+                                detail::key_plan(op,before,cfg.protocol,key_plans[worker]);
+                                if(!acquire_key_plan())break;
+                                auto& rows=scans[worker];
+                                ++s.observe_calls;
+                                const auto read_start=Clock::now();
+                                const bool verified=detail::observe_kvl_scan(index,range,after,&rows,composite_tree);
+                                s.tree_access_ns+=ns(Clock::now()-read_start);
+                                ++s.scan_calls;
+                                s.rows_scanned+=rows.size();
+                                if(!verified || !detail::same_observation(before,after,true)){
+                                    outcome=TxnResult::Conflict;break;
+                                }
+                                for(const auto& row:rows)
+                                    account_value(row.key,static_cast<const std::uint64_t*>(row.value));
+                                account_inserted(range,rows);
+                                continue;
+                            }
+                            const bool named_protocol=cfg.protocol==PolicyProtocol::LometKrl ||
                                 cfg.protocol==PolicyProtocol::PriorKey ||
                                 cfg.protocol==PolicyProtocol::GraefeModes;
-                            const bool enumerate_keys=kvl || cfg.protocol==PolicyProtocol::LometKrl ||
+                            const bool enumerate_keys=cfg.protocol==PolicyProtocol::LometKrl ||
                                 (cfg.protocol==PolicyProtocol::GraefeModes && cfg.named_fast_locks);
                             bool observed=false;
                             if(named_protocol) {
@@ -443,7 +483,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                 index.scan_range_into(range,rows);
                                 s.tree_access_ns+=ns(Clock::now()-scan_begin);++s.scan_calls;
                                 s.rows_scanned+=rows.size();
-                                const bool compare_keys=kvl || cfg.protocol==PolicyProtocol::LometKrl ||
+                                const bool compare_keys=cfg.protocol==PolicyProtocol::LometKrl ||
                                     (cfg.protocol==PolicyProtocol::GraefeModes && cfg.named_fast_locks);
                                 if(compare_keys) {
                                     auto expected=before.keys.begin();

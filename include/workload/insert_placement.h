@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <set>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 #include "common/types.h"
@@ -58,26 +59,40 @@ inline bool parse_insert_placement(const std::string& text, InsertPlacement& pla
 //   sequential_physical: physical key of the next logical key (official path)
 //   hot_physical: physical key of a zipf-drawn key (non-official paths)
 // For HotUnique the caller's `max_advance` bounds the walk; on exhaustion the
-// record falls back to the sequential frontier so an insert never spins.
+// sequential key is the fallback. Runtime HotUnique also checks outstanding
+// reservations and skips already occupied fallback positions.
+template<class KeySet>
 inline idx_key_t place_insert(InsertPlacement placement, idx_key_t hot_physical,
                               idx_key_t sequential_physical,
                               const std::vector<idx_key_t>& initial_keys,
-                              const std::set<idx_key_t>& inserted_keys,
-                              std::size_t max_advance) {
+                              const KeySet& inserted_keys,
+                              std::size_t max_advance,
+                              const std::set<idx_key_t>* reserved = nullptr) {
     switch (placement) {
         case InsertPlacement::HashedSequence:
             return sequential_physical;
         case InsertPlacement::HotDuplicate:
             return hot_physical;
         case InsertPlacement::HotUnique: {
+            const auto taken = [&](idx_key_t key) {
+                return std::binary_search(initial_keys.begin(), initial_keys.end(), key) ||
+                    inserted_keys.count(key) || (reserved && reserved->count(key));
+            };
             idx_key_t candidate = hot_physical;
-            for (std::size_t step = 0; step <= max_advance; ++step, ++candidate) {
-                const bool taken =
-                    std::binary_search(initial_keys.begin(), initial_keys.end(), candidate) ||
-                    inserted_keys.find(candidate) != inserted_keys.end();
-                if (!taken) return candidate;
+            for (std::size_t step = 0; ; ++step, ++candidate) {
+                if (!taken(candidate)) return candidate;
+                if (step == max_advance || candidate == (idx_key_t{1} << 63) - 1) break;
             }
-            return sequential_physical;
+            // In the runtime stream a previous hot insert may already
+            // occupy the sequential fallback, even after it committed.
+            if (!reserved) return sequential_physical;
+            candidate = sequential_physical;
+            while (taken(candidate)) {
+                if (candidate == (idx_key_t{1} << 63) - 1)
+                    throw std::overflow_error("YCSB-E fallback key space exhausted");
+                ++candidate;
+            }
+            return candidate;
         }
     }
     return sequential_physical;

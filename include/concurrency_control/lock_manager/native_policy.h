@@ -62,7 +62,8 @@ public:
     LocalNativePolicyClient& operator=(const LocalNativePolicyClient&) = delete;
     PolicyReply begin(WaitPolicy, std::uint64_t age, std::uint64_t budget_ns);
     PolicyReply acquire(txnid_t, LockMode, const KeyRangeEnt&, LockKind);
-    PolicyReply acquire_batch(txnid_t, LockMode, const std::vector<KeyRangeEnt>&, LockKind);
+    PolicyReply acquire_batch(txnid_t, LockMode, const std::vector<KeyRangeEnt>&, LockKind,
+                              bool leading_graefe_gap=false);
     PolicyReply check(txnid_t);
     PolicyReply prepare_commit(txnid_t);
     PolicyReply end(txnid_t);

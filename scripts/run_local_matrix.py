@@ -18,6 +18,7 @@ from pathlib import Path
 import subprocess
 
 LOCAL_PROTOCOLS = (
+    "none",
     "citron", "citron-native", "citron-no-wait",
     "lomet-krl",
     "graefe-modes",
@@ -117,6 +118,7 @@ def csv_row(output: str) -> dict[str, str]:
             "workload": "ycsb-e",
             "index": "v2",
             "cc": protocol,
+            "stream_keys_wait": result.get("stream_keys_wait", "unknown"),
             "threads": str(result.get("threads", "")),
             "transactions": str(attempts),
             "committed": str(committed),
@@ -229,6 +231,9 @@ def main() -> int:
     import os
     fraction_scan = defaults.get("scan_space_divisor") == 64
     runner_env = dict(os.environ, RRL_YCSBE_SCAN_1_64="1" if fraction_scan else "0")
+    if "spin_keys" in defaults:
+        runner_env["RRL_LOCAL_YCSBE_SPIN_KEYS"] = "1" if defaults["spin_keys"] else "0"
+    spin_keys = runner_env.get("RRL_LOCAL_YCSBE_SPIN_KEYS") == "1"
     index_by_protocol = defaults.get("index_by_protocol", {})
     def resolve_path(value):
         if value is None:
@@ -275,7 +280,7 @@ def main() -> int:
     parser.add_argument("--key-lock-table", choices=("auto", "generic", "compact"),
                         default=defaults.get("key_lock_table", "auto"),
                         help="physical key-range lock table; generic keeps next-key/Lomet/Graefe comparable")
-    parser.add_argument("--precision-lock-table", choices=("auto", "generic", "compact"),
+    parser.add_argument("--precision-lock-table", choices=("auto", "generic", "compact", "stream-slots"),
                         default=defaults.get("precision_lock_table", "generic"),
                         help="precision-lock table layout; generic keeps it comparable with the other protocols")
     parser.add_argument("--scan-proportions", nargs="+",
@@ -332,6 +337,7 @@ def main() -> int:
         "index_by_protocol": index_by_protocol,
         "scan_space_divisor": 64 if fraction_scan else None,
         "insert_placements": args.insert_placements,
+        "spin_keys": spin_keys,
         "max_attempts": args.max_attempts,
         "keys": args.keys,
         "transactions": args.txns,
@@ -395,6 +401,7 @@ def main() -> int:
             "matrix_bucket": str(case["bucket"]),
             "matrix_wait_policy": case["wait_policy"],
             "matrix_case": str(number),
+            "max_attempts": str(args.max_attempts),
             "matrix_leaf_keys": "" if case["leaf_keys"] is None else str(case["leaf_keys"]),
             "matrix_order": str(case["order"]),
             "matrix_insert_placement": case["insert_placement"],
@@ -422,7 +429,9 @@ def main() -> int:
                         "--citron-wait-us", str(defaults.get("citron_wait_us", 15)),
                         "--citron-k", str(defaults.get("citron_k", 2)),
                         "--citron-m", str(defaults.get("citron_m", 4))]
-        if case["cc"] != "none":
+        if case["cc"] == "none":
+            command += ["--max-attempts", str(args.max_attempts)]
+        else:
             if case["cc"] != "citron-native":
                 command += ["--wait-policy", case["wait_policy"]]
             command += ["--max-attempts", str(args.max_attempts),
@@ -448,6 +457,10 @@ def main() -> int:
         try:
             completed = subprocess.run(command, cwd=root, env=runner_env, text=True, capture_output=True, check=True)
             row = csv_row(completed.stdout)
+            if defaults.get("spin_keys") and row.get("stream_keys_wait") != "spin-both":
+                raise ValueError("requested spin-both but runner did not report it")
+            if case["cc"] == "precision-lock" and args.precision_lock_table == "stream-slots" and row.get("precision_lock_table") != "stream-slots":
+                raise ValueError("runner did not report the requested Precision stream slots")
             if fraction_scan:
                 row["trace_scan_semantics"]="uniform-width-1-to-2^57-clipped-at-2^63"
                 row["trace_range_length"]=""

@@ -8,6 +8,7 @@
 #include "concurrency_control/lock_manager/native_policy.h"
 #include "concurrency_control/lock_manager/range_batch.h"
 #include "native_txn_layout.h"
+#include "concurrency_control/lock_manager/stream_key_locks.h"
 #include "rdma/rdma_transport.h"
 #include "common/execution_context.h"
 #include <algorithm>
@@ -430,7 +431,7 @@ PolicyReply LocalNativePolicyClient::acquire(txnid_t id,LockMode mode,const KeyR
 
 PolicyReply LocalNativePolicyClient::acquire_batch(txnid_t id, LockMode mode,
                                                         const std::vector<KeyRangeEnt>& ranges,
-                                                        LockKind kind) {
+                                                        LockKind kind, bool leading_graefe_gap) {
     auto& p=*impl_;const auto start=Clock::now();bool waited=false;
     auto reply=[&](TxnResult result){return PolicyReply{result,id,waited?nanos(Clock::now()-start):0};};
     if (ranges.empty() || !valid_lock_mode_for_kind(mode,kind)) return reply(TxnResult::Error);
@@ -438,7 +439,12 @@ PolicyReply LocalNativePolicyClient::acquire_batch(txnid_t id, LockMode mode,
     for (;;) {
         const auto status=p.status(id);if(status!=TxnResult::Ok)return reply(status);
         p.conflicts.clear();RC rc=ERROR;
-        if (auto* batch=dynamic_cast<IRangeLockBatch*>(&p.physical))
+        if (leading_graefe_gap) {
+            auto* slots=dynamic_cast<StreamKeyLocks*>(&p.physical);
+            if (!slots || p.policy!=WaitPolicy::NoWait || mode!=LockMode::GraefeS ||
+                kind!=LockKind::GraefeKeyRange) return reply(TxnResult::Error);
+            rc=slots->lock_graefe_scan(id,ranges);
+        } else if (auto* batch=dynamic_cast<IRangeLockBatch*>(&p.physical))
             rc=batch->lock_batch(id,mode,ranges,kind,&p.conflicts);
         else {
             rc=RCOK;

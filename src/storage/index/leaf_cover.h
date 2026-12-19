@@ -95,12 +95,25 @@ inline bool host_key_neighbors(BTreePage* root,idx_key_t key,IndexKeyNeighbors& 
     out={};if(!root)return true;
     // Search strict neighbors separately. Equal keys can occupy several leaves
     // after a Deneva duplicate insert; neither neighbor may equal the probe.
+    bool bracketed=false;
     auto seek=[&](auto&& self,BTreePage* page,int kind,idx_key_t& answer)->bool {
         std::shared_lock<std::shared_mutex> held;
         if(concurrent)held=std::shared_lock<std::shared_mutex>(page->latch);
         if(page->is_leaf) {
             auto it=kind==1?std::upper_bound(page->keys.begin(),page->keys.end(),key):
                             std::lower_bound(page->keys.begin(),page->keys.end(),key);
+            // A strict bracket inside one latched leaf rules out any
+            // equal keys on adjacent pages. Otherwise retain the original
+            // independent searches across split duplicate runs.
+            if(kind==0 && it!=page->keys.begin() && it!=page->keys.end()){
+                auto after=it;
+                while(after!=page->keys.end() && *after==key)++after;
+                if(after!=page->keys.end()){
+                    out.predecessor=*(it-1);
+                    out.successor=*after;
+                    out.has_predecessor=out.has_successor=bracketed=true;
+                }
+            }
             if(kind==-1) {if(it==page->keys.begin())return false;answer=*--it;return true;}
             if(it==page->keys.end())return false;
             answer=*it;return true;
@@ -118,6 +131,7 @@ inline bool host_key_neighbors(BTreePage* root,idx_key_t key,IndexKeyNeighbors& 
     };
     idx_key_t candidate=0;
     out.present=seek(seek,root,0,candidate) && candidate==key;
+    if(bracketed)return true;
     out.has_predecessor=seek(seek,root,-1,out.predecessor);
     out.has_successor=seek(seek,root,1,out.successor);
     return true;

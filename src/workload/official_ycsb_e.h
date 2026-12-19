@@ -8,6 +8,9 @@ namespace rrl::workload_detail {
 class OfficialYcsbEKeyChooser {
 public:
     explicit OfficialYcsbEKeyChooser(const WorkloadConfig& config);
+    // Zipf draws use a fixed modulus. Once its entire domain is committed,
+    // later publications cannot change the draw or cause a rejection.
+    bool fixed_domain(idx_key_t prefix) const { return theta_!=0.0 && prefix>=zipf_modulus_; }
     idx_key_t next(std::mt19937_64& random, idx_key_t acknowledged_max,
                    idx_key_t contiguous_key_count,
                    const std::set<idx_key_t>& committed_out_of_order);

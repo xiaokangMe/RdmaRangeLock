@@ -5,14 +5,222 @@
 #include <set>
 #include <stdexcept>
 #include <limits>
+#include <algorithm>
 #include <array>
+#include <thread>
+#include <atomic>
+#include <mutex>
 namespace rrl { bool seed_index(BTreeIndex&, const WorkloadTrace&, std::unordered_map<idx_key_t,std::uint64_t>&); }
 using namespace rrl;
 int main(){
   auto fail=[](bool ok,const char* msg){if(!ok)std::cerr<<"FAIL: "<<msg<<"\n";return ok;};
+  // Independent reference: enumerate preceding sibling subtrees by width.
+  auto rank_matches=[](idx_key_t key){
+    const idx_key_t end=idx_key_t{1}<<63;
+    if(!key)return workload_detail::decimal_key_rank(0)==0;
+    auto digits=std::to_string(key);
+    idx_key_t expected=digits.size(), prefix=0;
+    for(char digit:digits){
+      auto first=prefix*10+(prefix==0);
+      prefix=prefix*10+(digit-'0');
+      for(auto sibling=first;sibling<prefix;++sibling){
+        for(idx_key_t scale=1;sibling<=(end-1)/scale;scale*=10){
+          auto remaining=end-sibling*scale;
+          expected+=remaining<scale?remaining:scale;
+        }
+      }
+    }
+    return workload_detail::decimal_key_rank(key)==expected;
+  };
+  for(idx_key_t p=1;p<=1000000000000000000ULL;p*=10)
+    for(unsigned digit=1;digit<=9;++digit)
+      for(auto key:{digit*p-1,digit*p,digit*p+1})
+        if(!fail(rank_matches(key),"decimal rank at prefix boundary"))return 1;
+  for(idx_key_t i=0;i<2048;++i)
+    if(!fail(rank_matches((idx_key_t{1}<<63)-i) && rank_matches(ycsb_hash_key(i)),
+             "decimal rank near upper bound and on hashed keys"))return 1;
   WorkloadConfig a; a.kind=WorkloadKind::YcsbA;a.key_count=1000;a.transaction_count=100;a.operations_per_transaction=10;a.zipf_theta=0;a.seed=9;
   auto ta=WorkloadTrace::generate(a); if(!fail(ta.transactions().size()==100,"ycsb txn")||!fail(ta.transactions()[0].operations.size()==10,"ycsb ops"))return 1;
   WorkloadConfig e=a;e.kind=WorkloadKind::YcsbE;e.range_length=8;auto te=WorkloadTrace::generate(e);
+  {
+    auto config=e;
+    config.insert_placement=InsertPlacement::HotUnique;
+    config.scan_proportion=0.75;
+    OfficialYcsbEStream blocking(config,4), spinning(config,4,false,true);
+    std::array<TransactionTrace,4> lhs,rhs;
+    const auto deadline=std::chrono::steady_clock::time_point::max();
+    for(unsigned batch=0;batch<512;++batch){
+      for(unsigned w=0;w<4;++w){
+        if(!blocking.next(w,lhs[w],deadline) || !spinning.next(w,rhs[w],deadline))return 1;
+        const auto& x=lhs[w].operations.at(0);
+        const auto& y=rhs[w].operations.at(0);
+        if(!fail(x.kind==y.kind && x.key==y.key && x.end_key==y.end_key && x.value==y.value &&
+                 lhs[w].txn_id==rhs[w].txn_id,"stream wait policy changed request"))return 1;
+      }
+      // Complete inserts out of order, leaving occasional holes at the frontier.
+      for(unsigned w:{3u,1u,0u,2u}){
+        const bool commit=(batch+w)%5!=0;
+        blocking.complete(w,lhs[w],commit);
+        spinning.complete(w,rhs[w],commit);
+      }
+    }
+  }
+  for(bool spin:{false,true}){
+    auto c=e;c.key_count=1;c.scan_proportion=0;c.insert_placement=InsertPlacement::HotUnique;
+    const auto deadline=std::chrono::steady_clock::time_point::max();
+    OfficialYcsbEStream stream(c,3,false,spin);
+    TransactionTrace x,y,z;
+    stream.next(0,x,deadline);stream.next(1,y,deadline);
+    if(!fail(x.operations[0].key!=y.operations[0].key,"concurrent HotUnique reservations collide"))return 1;
+    stream.complete(0,x,false);
+    stream.next(2,z,deadline);
+    if(!fail(x.operations[0].key==z.operations[0].key,"rollback did not free key"))return 1;
+    stream.complete(1,y,true);stream.complete(2,z,true);
+    c.insert_placement=InsertPlacement::HotDuplicate;
+    OfficialYcsbEStream dup(c,2,false,spin);
+    dup.next(0,x,deadline);dup.next(1,y,deadline);
+    if(!fail(x.operations[0].key==y.operations[0].key,"duplicate placement changed"))return 1;
+    dup.complete(0,x,true);dup.complete(1,y,true);
+    c.insert_placement=InsertPlacement::HotUnique;c.key_count=64;c.scan_proportion=.6;
+    OfficialYcsbEStream mixed(c,8,false,spin);
+    std::mutex guard;std::set<idx_key_t> taken;
+    for(unsigned k=0;k<c.key_count;++k)taken.insert(ycsb_string_order_key(k));
+    std::atomic<bool> ok{true};
+    std::array<std::thread,8> threads;
+    for(unsigned w=0;w<threads.size();++w)threads[w]=std::thread([&,w]{
+      TransactionTrace t;
+      for(unsigned i=0;i<1000;++i){
+        mixed.next(w,t,deadline);
+        const auto& op=t.operations.at(0);
+        if(op.kind==OperationKind::Insert){
+          std::lock_guard<std::mutex> lock(guard);
+          if(!taken.insert(op.key).second)ok=false;
+          const bool commit=i%5!=0;
+          mixed.complete(w,t,commit);
+          if(!commit)taken.erase(op.key);
+        }else{
+          if(op.key>=op.end_key)ok=false;
+          mixed.complete(w,t,true);
+        }
+      }
+    });
+    for(auto& t:threads)t.join();
+    if(!fail(ok,"concurrent stream uniqueness"))return 1;
+  }
+  // Keep an independent ordered set containing only committed keys.
+  // Check wide scans spanning several partitions while inserts are pending.
+  for(bool spin:{false,true}){
+    auto c=e;c.key_count=8192;c.scan_proportion=.70;c.range_length=240;
+    c.insert_placement=InsertPlacement::HotUnique;
+    OfficialYcsbEStream stream(c,8,false,spin);
+    std::set<idx_key_t> visible,pending;
+    for(idx_key_t i=0;i<c.key_count;++i)visible.insert(ycsb_string_order_key(i));
+    std::array<TransactionTrace,8> batch;
+    for(unsigned round=0;round<500;++round){
+      for(unsigned w=0;w<batch.size();++w){
+        stream.next(w,batch[w],std::chrono::steady_clock::time_point::max());
+        const auto& op=batch[w].operations.at(0);
+        if(op.kind==OperationKind::Insert){
+          if(!fail(!visible.count(op.key) && pending.insert(op.key).second,"duplicate reservation"))return 1;
+        }else{
+          auto it=visible.lower_bound(op.key);
+          auto count=op.value & 0xffffffffULL;
+          if(!fail(count<=c.range_length,"scan too long"))return 1;
+          idx_key_t last=op.key;
+          for(idx_key_t n=0;n<count;++n){
+            if(!fail(it!=visible.end(),"scan past committed set"))return 1;
+            last=*it++;
+          }
+          if(!fail(op.end_key==(it==visible.end()?last+1:*it),"incorrect committed scan fence"))return 1;
+        }
+      }
+      for(unsigned w:{6u,2u,0u,4u,7u,3u,1u,5u}){
+        const auto& op=batch[w].operations.at(0);
+        bool commit=(round+w)%5!=0;
+        stream.complete(w,batch[w],commit);
+        if(op.kind==OperationKind::Insert){
+          pending.erase(op.key);
+          if(commit)visible.insert(op.key);
+        }
+      }
+    }
+  }
+  {
+    const std::vector<idx_key_t> initial{1,5};
+    const std::set<idx_key_t> inserted{6},reserved{7};
+    if(!fail(place_insert(InsertPlacement::HotUnique,1,5,initial,inserted,0,&reserved)==8,
+             "fallback overwrote a committed or pending key"))return 1;
+  }
+  // Deliberately finish out of order and leave several holes below
+  // the high-water mark. A rollback must not skip a lower free key.
+  {
+    auto c=e;c.key_count=64;c.scan_proportion=0;
+    c.insert_placement=InsertPlacement::HashedSequence;
+    OfficialYcsbEStream stream(c,5,false,true);
+    std::array<TransactionTrace,5> batch;
+    auto next=[&](unsigned w,idx_key_t logical){
+      stream.next(w,batch[w],std::chrono::steady_clock::time_point::max());
+      return batch[w].operations.at(0).key==ycsb_string_order_key(logical);
+    };
+    for(unsigned w=0;w<5;++w)if(!fail(next(w,64+w),"fresh logical key"))return 1;
+    for(unsigned w:{4u,3u,0u,2u,1u})stream.complete(w,batch[w],w==0 || w==2 || w==4);
+    if(!fail(next(0,65) && next(1,67) && next(2,69),"recycle in order"))return 1;
+    stream.complete(1,batch[1],true);
+    stream.complete(2,batch[2],true);
+    stream.complete(0,batch[0],false);
+    if(!fail(next(0,65),"repeat rollback"))return 1;
+    stream.complete(0,batch[0],true);
+    if(!fail(next(0,70),"frontier after recycling"))return 1;
+    stream.complete(0,batch[0],true);
+  }
+  // Saturate the partition pin budget, cross empty tails and verify that
+  // replay preserves the sampled length (including truncation at EOF).
+  for(bool spin:{false,true}){
+    auto c=e;c.key_count=8192;c.range_length=16384;c.scan_proportion=.75;
+    c.zipf_theta=1.2;c.insert_placement=InsertPlacement::HotUnique;
+    OfficialYcsbEStream ranges(c,1,false,spin),counts(c,1,true,spin);
+    std::vector<idx_key_t> visible;
+    for(idx_key_t i=0;i<c.key_count;++i)visible.push_back(ycsb_string_order_key(i));
+    std::sort(visible.begin(),visible.end());
+    unsigned wide=0,truncated=0;
+    for(unsigned i=0;i<512;++i){
+      TransactionTrace a,b;
+      auto deadline=std::chrono::steady_clock::time_point::max();
+      ranges.next(0,a,deadline);counts.next(0,b,deadline);
+      auto& op=a.operations.at(0);
+      if(!fail(op.kind==b.operations.at(0).kind && op.key==b.operations.at(0).key,
+               "wide scan replay changed draw"))return 1;
+      auto it=std::lower_bound(visible.begin(),visible.end(),op.key);
+      bool commit=i%5!=0;
+      if(op.kind==OperationKind::RangeRead){
+        auto n=std::min<std::size_t>(b.scan_count,visible.end()-it);
+        auto end=it+n==visible.end() ? (n ? visible.back() : op.key)+1 : it[n];
+        if(!fail(n==(op.value&0xffffffffULL) && op.end_key==end,"wide scan endpoint"))return 1;
+        wide+=n>4096;truncated+=n<b.scan_count;
+      }else if(commit)visible.insert(it,op.key);
+      ranges.complete(0,a,commit);counts.complete(0,b,commit);
+    }
+    if(!fail(wide && truncated,"missing wide or truncated scans"))return 1;
+  }
+  // Range and count scans must consume the same committed draws.
+  for(double theta:{0.,0.9,1.,1.5}){
+    auto c=e;c.key_count=8192;c.scan_proportion=.75;c.zipf_theta=theta;
+    c.insert_placement=InsertPlacement::HotUnique;
+    OfficialYcsbEStream ranges(c,8,false,true),counts(c,8,true,true);
+    std::array<TransactionTrace,8> a,b;
+    auto deadline=std::chrono::steady_clock::time_point::max();
+    for(unsigned round=0;round<512;++round){
+      for(unsigned w=0;w<8;++w){
+        ranges.next(w,a[w],deadline);counts.next(w,b[w],deadline);
+        auto& x=a[w].operations.at(0);auto& y=b[w].operations.at(0);
+        if(!fail(x.kind==y.kind && x.key==y.key,"range versus count draw"))return 1;
+      }
+      for(unsigned w:{3u,0u,6u,2u,7u,1u,5u,4u}){
+        bool commit=(round+w)%4!=0;
+        ranges.complete(w,a[w],commit);counts.complete(w,b[w],commit);
+      }
+    }
+  }
   size_t ranges=0,inserts=0;
   for(const auto& txn:te.transactions()) {
     if(!fail(txn.operations.size()==1,"official YCSB-E has one operation per transaction"))return 1;

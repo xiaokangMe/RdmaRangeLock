@@ -12,6 +12,44 @@ struct KeyObservation {
     IndexKeyNeighbors lower,upper;
     std::vector<idx_key_t> keys;
 };
+// A KVL scan locks each distinct key in [lo,hi) and the first key at
+// or beyond hi (or EOF). Capture exactly these names in one latch-coupled
+// pass. Never acquire transaction locks inside the page visitor.
+inline bool observe_kvl_scan(BTreeIndex& tree,const KeyRangeEnt& range,KeyObservation& out,
+                             std::vector<KeyValue>* rows=nullptr, BTreeLatch* composite=nullptr) {
+    out.lower={};
+    out.upper={};
+    out.keys.clear();
+    if(rows)rows->clear();
+    bool fence=false;
+    auto visit=[&](const KeyValue* row,bool inside){
+        if(!inside){
+            fence=true;
+            if(row){
+                if(row->key==range.EndKey)out.upper.present=true;
+                else {out.upper.has_successor=true;out.upper.successor=row->key;}
+            }
+            return IndexVisitDecision::Stop;
+        }
+        if(out.keys.empty() || out.keys.back()!=row->key)out.keys.push_back(row->key);
+        if(rows)rows->push_back(*row);
+        return IndexVisitDecision::Continue;
+    };
+    if(!composite)return tree.visit_range_latched(range,visit) && fence;
+    // KRL and Graefe need the strict predecessor as well as the KVL
+    // key sequence. Reconstruct only the boundaries used by key_plan.
+    auto& n=out.lower;
+    auto& u=out.upper;
+    if(!composite->visit_range_with_predecessor(range,visit,&n) || !fence)return false;
+    n.present=!out.keys.empty() && out.keys.front()==range.StartKey;
+    if(!n.present) {
+        n.has_successor=!out.keys.empty() || u.present || u.has_successor;
+        n.successor=!out.keys.empty()?out.keys.front():(u.present?range.EndKey:u.successor);
+    }
+    u.has_predecessor=!out.keys.empty() || n.has_predecessor;
+    u.predecessor=out.keys.empty()?n.predecessor:out.keys.back();
+    return true;
+}
 inline bool same_neighbors(const IndexKeyNeighbors& a,const IndexKeyNeighbors& b) {
     return a.present==b.present && a.has_predecessor==b.has_predecessor &&
         a.has_successor==b.has_successor &&

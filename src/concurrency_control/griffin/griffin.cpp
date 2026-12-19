@@ -152,7 +152,10 @@ struct BTreeGriffin::Impl {
         }
         Entry* conflict(const KeyRangeEnt& range,const Entry* skip=nullptr)const {
             for(auto* e=tail.load();e;e=e->older.load())
-                if(e!=skip && e->range.overlaps(range))return e;
+                // Finished predicates no longer protect a reader. Updates,
+                // including committed but unsynced keys, still fence scans.
+                if(e!=skip && (e->update || e->status.load()==Entry::Active)
+                   && e->range.overlaps(range))return e;
             return nullptr;
         }
         ~List(){
@@ -502,7 +505,10 @@ RC BTreeGriffin::apply_batch(const std::vector<IndexMutation>& changes){
         auto rc=tx.write(c);
         if(rc!=RCOK)return rc;
     }
-    if(!changes.empty() && impl_->after_hash_batch)impl_->after_hash_batch();
+    if(!changes.empty() && impl_->after_hash_batch) {
+        try { impl_->after_hash_batch(); }
+        catch (...) { impl_->failed=true; return ERROR; }
+    }
     tx.finish(true);
     return RCOK;
 }

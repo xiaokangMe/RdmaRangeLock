@@ -373,12 +373,35 @@ struct Index::Impl {
         return Status::Conflict;
     }
 
+    // One accumulator per scan, including retries. Publish on every exit,
+    // including a partial scan that hit a conflicting RID. The clock still
+    // brackets each lock_row call, so lock_ns excludes row materialization.
+    struct RowStats {
+        Impl& index;
+        std::uint64_t shared{0}, ns{0};
+        ~RowStats() {
+            if (shared) {
+                index.key_acquires.fetch_add(shared, std::memory_order_relaxed);
+                index.row_s_acquires.fetch_add(shared, std::memory_order_relaxed);
+            }
+            if (ns) index.lock_ns.fetch_add(ns, std::memory_order_relaxed);
+        }
+        struct Timer {
+            std::uint64_t& total;
+            std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
+            ~Timer() {
+                total += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count();
+            }
+        };
+    };
+
     // Deneva double mode: every touched row takes an S/X lock as well as the
     // leaf/range lock. Row locks are held until commit, matching Deneva's
     // finish()/unlock_read_data + unlock_read_range split.
-    Status lock_row(State& tx, RidLock* lock, bool write,
+    Status lock_row(State& tx, RidLock* lock, bool write, RowStats& stats,
                     std::size_t prior_count = SIZE_MAX) {
-        ScopeNs lock_timer(lock_ns);
+        RowStats::Timer lock_timer{stats.ns};
         if (!lock) return Status::Invalid;
         const auto count = std::min(prior_count, tx.locks.size());
         for (std::size_t i = 0; i < count; ++i) {
@@ -425,8 +448,7 @@ struct Index::Impl {
                     continue;
                 }
                 tx.locks.push_back({lock, false});
-                ++key_acquires;
-                ++row_s_acquires;
+                ++stats.shared;
                 return Status::Ok;
             }
         }
@@ -453,7 +475,8 @@ struct Index::Impl {
 
     Status lock_row_if_double(State& tx, RidLock* lock) {
         if (granularity != Granularity::Double) return Status::Ok;
-        return lock_row(tx, lock, false);
+        RowStats stats{*this};
+        return lock_row(tx, lock, false, stats);
     }
 
     void note_read(State& tx, Page* page) {
@@ -626,8 +649,8 @@ struct Index::Impl {
 
     // Called before publishing a newly created lock resource. All children
     // moved by a split stay under the splitting transaction's X protection.
-    void protect_new(State& tx, Page* page) {
-        if (acquire_leaf(tx, page, true, true) != Status::Ok)
+    void protect_new(State& tx, Page* page, bool parent = true) {
+        if (acquire_leaf(tx, page, true, parent) != Status::Ok)
             throw std::logic_error("unpublished Deneva page already locked");
     }
 
@@ -641,7 +664,7 @@ struct Index::Impl {
         }
         ++splits;
         if (page == root) {
-            split_root(tx, leaf);
+            split_root(tx, leaf, true);
             leaf.release();
             return;
         }
@@ -683,7 +706,7 @@ struct Index::Impl {
                 break;
             }
             if (parent == root) {
-                split_root(tx, held);
+                split_root(tx, held, true);
                 break;
             }
             Page* new_right = make_page(false);
@@ -711,7 +734,7 @@ struct Index::Impl {
         }
     }
 
-    void split_root(State& tx, Hold& held) {
+    void split_root(State& tx, Hold& held, bool loading = false) {
         Page* page = held.page;
         const bool was_leaf = page->leaf;
         page->sm = true;
@@ -733,6 +756,12 @@ struct Index::Impl {
         Entry separator;
         Page* old_next = copied->next;
         if (was_leaf) {
+            if (!loading && isolation == Isolation::Strict2PL && !middle()) {
+                // The old root becomes internal. Transfer protection before
+                // either new leaf becomes reachable from it.
+                protect_new(tx, copied, false);
+                protect_new(tx, right, false);
+            }
             separator = split_leaf_records(copied, right);
             note_write(tx, copied);
             note_write(tx, right);
@@ -867,6 +896,8 @@ struct Index::Impl {
         explicit SplitX(Impl& i) : index(i) {}
         SplitX(const SplitX&) = delete;
         Status take(State& tx, Page* page, bool parent, bool direct = true) {
+            if (!parent && !index.middle() && index.isolation == Isolation::Strict2PL)
+                return index.acquire_leaf(tx, page, true);
             if (parent && direct && index.middle())
                 return index.acquire_leaf(tx, page, true, true);
             for (const auto& h : tx.held_leaves)
@@ -926,10 +957,12 @@ struct Index::Impl {
     Status lock_path(State& tx, SplitPath* path, LockedParent* above, const Entry& entry) {
         Page* page = path->page;
         const bool internal = path->child != nullptr;
+        // Match ordinary inserts: latch top-down, then try the intent
+        // word without waiting. Avoid monopolizing X while queued for a latch.
+        Hold latch(page, true);
         SplitX x(*this);
         if (x.take(tx, page, internal, internal && !path->child->child) != Status::Ok)
             return Status::Conflict;
-        Hold latch(page, true);
         if (page->retired || page->sm || page->leaf == internal ||
             (above && parent_of(page) != above->latch.page)) return Status::Conflict;
         if (internal) {
@@ -947,6 +980,7 @@ struct Index::Impl {
         const auto rc = put(tx, page, entry);
         if (rc != Status::Ok) return rc;
         Page* right = make_page(true);
+        if (isolation == Isolation::Strict2PL && !middle()) protect_new(tx, right, false);
         const Entry separator = split_leaf_records(page, right);
         note_write(tx, right);
         right->prev = page;
@@ -1251,6 +1285,7 @@ Status Index::next(Transaction& transaction, Cursor& cursor, Entry& result) {
 
 Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std::vector<Entry>& rows) {
     ScopeNs scan_timer(impl_->scan_ns);
+    Impl::RowStats stats{*impl_};
     rows.clear();
     if (start >= end) return Status::Ok;
     auto& tx = *transaction.state_;
@@ -1292,7 +1327,7 @@ Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std
                     }
                     RidLock* rid_lock = item.rids[r].lock;
                     const auto row_locked = impl_->granularity == Granularity::Double
-                        ? impl_->lock_row(tx, rid_lock, false, prior_count) : Status::Ok;
+                        ? impl_->lock_row(tx, rid_lock, false, stats, prior_count) : Status::Ok;
                     if (row_locked != Status::Ok) {
                         impl_->unlock_tx(tx, page, false);
                         hold.release();

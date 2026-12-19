@@ -77,9 +77,13 @@ static int run(int argc, char** argv) {
     const char* scan_semantics=fraction && std::string(fraction)=="1" ? "one-64th-space" :
         native_count_scan ? "start-key-record-count" : "sorted-key-count-limited";
     std::unique_ptr<OfficialYcsbEStream> official_stream;
+    const char* spin_setting=std::getenv("RRL_LOCAL_YCSBE_SPIN_KEYS");
+    const bool spin_keys=spin_setting && std::string(spin_setting)=="1" &&
+        (index_name=="v2" || index_name=="griffin") && !policy.shared_local_state && !policy.txn_state_port &&
+        policy.coordinator_host.empty() && !policy.use_coroutines;
     if(measured && official_ycsb_e(config.kind))
         official_stream=std::make_unique<OfficialYcsbEStream>(config,config.threads*policy.coroutines,
-            native_count_scan);
+            native_count_scan,spin_keys);
     policy.official_ycsb_e_stream=official_stream.get();
     const bool deneva_single =
         cc == "deneva-single-range-lock" ||
@@ -90,7 +94,7 @@ static int run(int argc, char** argv) {
         cc == "deneva-double-leaf-range-kvl";
     const bool deneva_middle = cc == "deneva-middle-range-lock";
     if (deneva_single || deneva_double || deneva_middle)
-        return run_leaf_range_kvl_adapter(trace, config, policy, order, deneva_double, official_stream.get(), deneva_middle);
+        return run_leaf_range_kvl_adapter(trace, config, policy, order, deneva_double, official_stream.get(), deneva_middle, spin_keys);
     if(hot_schedule) {
         std::unordered_map<idx_key_t,std::size_t> write_frequency;
         for(const auto& txn:trace.transactions())for(const auto& op:txn.operations)
@@ -181,6 +185,11 @@ static int run(int argc, char** argv) {
     const bool compact_key=compact_key_supported && policy.key_lock_table!="generic";
     if(policy.precision_lock_table!="auto" && cc!="precision-lock")
         throw std::invalid_argument("precision-lock-table is for local precision-lock only");
+    const bool precision_slots = policy.precision_lock_table=="stream-slots";
+    if (precision_slots && (!streamed_ycsb_e || !record_contexts || index_name!="v2" ||
+        policy.shared_local_state || policy.txn_state_port || !policy.coordinator_host.empty() ||
+        policy.wait_policy!=WaitPolicy::NoWait || policy.use_coroutines || policy.coroutines!=1))
+        throw std::invalid_argument("Precision stream slots require local v2 YCSB-E, no-wait and one thread per context");
     const bool compact_precision_supported=!streamed_ycsb_e && cc=="precision-lock" && index_name!="rdma" && index_name!="rolex-rdma" &&
         policy.coordinator_host.empty() && !policy.txn_state_port && !policy.shared_local_state &&
         !policy.native_object_locks && !policy.leaf_hierarchy && !policy.dag_hierarchy && !policy.separator_hierarchy &&
@@ -352,7 +361,11 @@ static int run(int argc, char** argv) {
             }
             rdma_failure=locks.last_failure(); rdma_failure_shard=locks.last_failure_shard();
         } else {
-            if (stream_slots) {
+            if (precision_slots) {
+                StreamKeyLocks locks(record_contexts, LockKind::PrecisionPredicate, 1);
+                stats = run_policy_workload(*index, locks, trace, policy);
+                if (locks.get_lock_count()) ++stats.lock_release_failures;
+            } else if (stream_slots) {
                 const auto kind = kvl ? LockKind::NextKey : policy.protocol == PolicyProtocol::LometKrl ?
                     LockKind::LometKeyRange : LockKind::GraefeKeyRange;
                 StreamKeyLocks locks(record_contexts, kind,
@@ -462,6 +475,7 @@ static int run(int argc, char** argv) {
         std::cout << ",key_lock_table,key_lock_bytes,key_directory_bytes,key_state_bytes,key_held_capacity_bytes,key_latency,key_statistics";
         std::cout << ",hierarchy_lock_table,hierarchy_lock_bytes,hierarchy_state_bytes,hierarchy_held_capacity_bytes,hierarchy_lease_bytes,hierarchy_plan_bytes,hierarchy_cas_retries,hierarchy_implicit_root,hierarchy_padded,hierarchy_latency,hierarchy_statistics";
         std::cout << ",retry_backoff,retry_backoff_count,retry_backoff_total_ns,committed_read_only,committed_with_writes";
+        std::cout << ",stream_keys_wait";
         if(paper)std::cout<<",paper_insert_c,paper_insert_r,paper_scan_c,paper_scan_r";
         std::cout << '\n';
         std::cout << workload_label << ',' << index_name << ',' << cc_label << ',' << config.threads << ','
@@ -561,7 +575,7 @@ static int run(int argc, char** argv) {
                   << ',' << (citron_run?extra.citron_wait_us:0) << ',' << (citron_native?"local-bakery-u63-exclusive-S-as-X":citron_stream?"local-stream-u63-exclusive-S-as-X":citron_run?"exclusive-range-S-as-X":"none")
                   << ',' << (index_name=="rolex"?extra.rolex_epsilon:0) << ',' << (index_name=="rolex"?extra.rolex_segment_keys:0)
                   << ',' << (index_name=="rolex"?extra.rolex_arena_leaves:0) << ',' << (index_name=="rolex"?extra.rolex_hugepages:0);
-        std::cout << ',' << (cc=="precision-lock"?(compact_precision?"compact":"generic"):"not-applicable")
+        std::cout << ',' << (cc=="precision-lock"?(precision_slots?"stream-slots":compact_precision?"compact":"generic"):"not-applicable")
                   << ',' << stats.policy.precision_lock_bytes << ',' << stats.policy.precision_plan_bytes
                   << ',' << stats.policy.precision_state_bytes << ',' << stats.policy.precision_held_bytes
                   << ',' << (policy.precision_latency?1:0) << ',' << (policy.precision_statistics?1:0);
@@ -596,6 +610,7 @@ static int run(int argc, char** argv) {
         std::cout << ',' << ((compact_record || compact_key || compact_exact || compact_precision || compact_hierarchy || compact_leaf)?policy.retry_backoff:"not-applicable")
                   << ',' << stats.policy.retry_backoff_count << ',' << stats.policy.retry_backoff_ns
                   << ',' << stats.policy.committed_read_only << ',' << stats.policy.committed_with_writes;
+        std::cout << ',' << (official_stream ? (spin_keys ? "spin-both" : "blocking") : "n/a");
         if(paper)std::cout<<','<<stats.policy.paper_insert_c<<','<<stats.policy.paper_insert_r
                           <<','<<stats.policy.paper_scan_c<<','<<stats.policy.paper_scan_r;
         std::cout << '\n';

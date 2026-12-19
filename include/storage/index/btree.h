@@ -206,6 +206,8 @@ public:
     std::vector<KeyValue> scan_range(const KeyRangeEnt& range) const override;
     void scan_range_into(const KeyRangeEnt&, std::vector<KeyValue>&) const override;
     bool visit_range_latched(const KeyRangeEnt&, const IndexRangeVisitor&) const override;
+    bool visit_range_with_predecessor(const KeyRangeEnt&, const IndexRangeVisitor&,
+                                      IndexKeyNeighbors* lower) const;
     std::size_t size() const override;
     bool key_neighbors(idx_key_t, IndexKeyNeighbors&) const override;
     bool key_range_into(const KeyRangeEnt&, std::vector<idx_key_t>&) const override;

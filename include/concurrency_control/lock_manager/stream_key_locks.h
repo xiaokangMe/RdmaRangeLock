@@ -13,6 +13,10 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
     enum State : unsigned { Idle, Scan, Insert };
     struct alignas(64) Slot {
         std::atomic<unsigned> state{Idle};
+        // One atomic snapshot of the high 32 bits of the interval or
+        // extreme KVL names. An inverted span means RID only.
+        static constexpr uint64_t no_names = uint64_t{UINT32_MAX} << 32;
+        std::atomic<uint64_t> names{no_names};
         mutable std::mutex guard;
         txnid_t owner{};
         std::vector<RangeLock> held;
@@ -30,15 +34,22 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
     std::unique_ptr<Slot[]> slots_;
 
     RC publish(txnid_t id, LockMode mode, const KeyRangeEnt* ranges,
-               std::size_t n, LockKind kind, std::vector<txnid_t>* conflicts) {
+               std::size_t n, LockKind kind, std::vector<txnid_t>* conflicts,
+               bool leading_gap=false) {
+        // Precision's one operation publishes either the scan predicate
+        // or the existing fused point Lp+Lu. Both use RangeLock::conflicts.
+        const bool precision = kind_ == LockKind::PrecisionPredicate;
+        const bool write = precision && kind == LockKind::PrecisionWrite;
         const bool kvl=kind_==LockKind::NextKey;
         const bool rid=kvl && kind==LockKind::Record && mode==LockMode::X;
-        if (!id || !n || (kind != kind_ && !rid) || !valid_lock_mode_for_kind(mode, kind))
+        if (!id || !n || (kind != kind_ && !rid && !write) || !valid_lock_mode_for_kind(mode, kind))
             return ERROR;
-        const bool scan = (kvl && mode==LockMode::S) || mode == LockMode::LometS_N ||
+        if (precision && (n != 1 || ranges[0].empty() ||
+                          !valid_precision_request(mode, kind, ranges[0]))) return ERROR;
+        const bool scan = ((kvl || precision) && mode==LockMode::S) || mode == LockMode::LometS_N ||
             mode == LockMode::GraefeNS || mode == LockMode::GraefeS;
         if (kvl && !scan && !rid && mode!=LockMode::IX) return ERROR;
-        if (!kvl && !scan && mode != LockMode::GraefeNX && mode != LockMode::GraefeXN &&
+        if (!kvl && !precision && !scan && mode != LockMode::GraefeNX && mode != LockMode::GraefeXN &&
             mode != LockMode::LometIIn_N && mode != LockMode::LometIIn_X)
             return ERROR;
         for (std::size_t i = 0; i < n; ++i)
@@ -47,16 +58,32 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
         auto& mine = slots_[id % count_];
         const auto next = scan ? Scan : Insert;
         const auto prior = mine.state.load();
-        if (prior != Idle && (mine.owner != id || prior != next)) return ERROR;
+        if (prior != Idle && (precision || mine.owner != id || prior != next)) return ERROR;
         const auto old_size = mine.held.size();
         const auto low = mine.low, high = mine.high;
+        const auto old_names = !precision && prior != Idle ? mine.names.load() : Slot::no_names;
+        auto names = old_names;
+        if (kvl && !rid) {
+            auto lo = names >> 32, hi = names & UINT32_MAX;
+            for (std::size_t j=0;j<n;++j) {
+                const auto name = (ranges[j].has_start ? ranges[j].StartKey : UINT64_MAX) >> 32;
+                lo = std::min(lo,name);
+                hi = std::max(hi,name);
+            }
+            names = (lo << 32) | hi;
+        }
         {
             std::lock_guard<std::mutex> lock(mine.guard);
             mine.owner = id;
             for (std::size_t i = 0; i < n; ++i)
-                mine.append({id, mode, kind, ranges[i]});
+                mine.append({id, leading_gap && i==0 ? LockMode::GraefeNS : mode, kind, ranges[i]});
+            // Include both endpoints (even open ones) and every previous
+            // component. Touching intervals still need the full mode matrix.
+            if (!precision && !kvl)
+                names = (uint64_t(mine.low >> 32) << 32) | (mine.high >> 32);
             // SC store before SC peer loads prevents two conflicting first
             // publications both observing Idle. Extensions also take guard.
+            if (!precision) mine.names.store(names);
             mine.state.store(next);
         }
         bool blocked = false;
@@ -65,6 +92,19 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
             if (&peer == &mine) continue;
             const auto seen = peer.state.load();
             if (seen == Idle || (scan && seen == Scan)) continue;
+            if (kvl) {
+                // RID and next-key never conflict, and IX/IX is compatible.
+                // The snapshot may reject only disjoint names. A later
+                // extension publishes before checking us in the reverse direction.
+                if (rid && seen == Scan) continue;
+                if (!scan && !rid && seen == Insert) continue;
+            }
+            if (!precision && !rid) {
+                const auto other = peer.names.load();
+                if (other == Slot::no_names ||
+                    (other >> 32) > (names & UINT32_MAX) ||
+                    (names >> 32) > (other & UINT32_MAX)) continue;
+            }
             std::lock_guard<std::mutex> lock(peer.guard);
             if (peer.held.empty() || mine.high < peer.low || peer.high < mine.low)
                 continue;
@@ -94,6 +134,7 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
         mine.low = low;
         mine.high = high;
         if (!old_size) mine.owner = 0;
+        if (!precision) mine.names.store(old_names);
         mine.state.store(prior);
         return AbortConflict;
     }
@@ -101,7 +142,7 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
 public:
     StreamKeyLocks(std::size_t contexts, LockKind kind, std::size_t reserve)
         : count_(contexts), kind_(kind), slots_(new Slot[contexts]) {
-        if (!contexts || (kind != LockKind::NextKey && kind != LockKind::LometKeyRange && kind != LockKind::GraefeKeyRange))
+        if (!contexts || (kind != LockKind::PrecisionPredicate && kind != LockKind::NextKey && kind != LockKind::LometKeyRange && kind != LockKind::GraefeKeyRange))
             throw std::invalid_argument("invalid stream key lock geometry");
         for (std::size_t i = 0; i < count_; ++i)
             slots_[i].held.reserve(reserve);
@@ -113,6 +154,13 @@ public:
     RC lock_batch(txnid_t id, LockMode mode, const std::vector<KeyRangeEnt>& ranges,
                   LockKind kind, std::vector<txnid_t>* conflicts) override {
         return publish(id, mode, ranges.data(), ranges.size(), kind, conflicts);
+    }
+    // Publish NS on the leading gap and S on each following key/gap
+    // unit in one slot. Keep their distinct modes in the held plan.
+    RC lock_graefe_scan(txnid_t id, const std::vector<KeyRangeEnt>& ranges) {
+        if (ranges.size()<2 || (ranges.front().has_start && ranges.front().start_bound!=Bound::Open)) return ERROR;
+        return publish(id,LockMode::GraefeS,ranges.data(),ranges.size(),
+                       LockKind::GraefeKeyRange,nullptr,true);
     }
     // The only early release in this workload is KRL's instant intention.
     RC unlock(txnid_t id, const KeyRangeEnt& r, LockKind kind) override {

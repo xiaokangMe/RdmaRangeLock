@@ -240,7 +240,7 @@ void stats_json(const Stats& s) {
 int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
                                        const rrl::WorkloadConfig& workload,
                                        const rrl::PolicyRunConfig& policy,
-                                       std::size_t order, bool double_range, rrl::OfficialYcsbEStream* stream, bool middle) try {
+                                       std::size_t order, bool double_range, rrl::OfficialYcsbEStream* stream, bool middle, bool spin_keys) try {
     Config c;
     c.keys = workload.key_count;
     c.trace_txns = workload.transaction_count;
@@ -302,6 +302,7 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
               << ",\"wait_policy\":\"" << c.wait_policy << "\",\"theta\":" << c.theta
               << ",\"keys\":" << c.keys << ",\"threads\":" << c.threads
               << ",\"configured_txns\":" << c.trace_txns
+              << ",\"stream_keys_wait\":\"" << (stream ? (spin_keys ? "spin-both" : "blocking") : "n/a") << "\""
               << ",\"transaction_source\":\"" << (stream ? "generated-stream" : "finite-trace") << "\""
               << ",\"ops_per_txn\":1"
               << ",\"range_length\":" << c.width << ",\"seed\":" << c.seed

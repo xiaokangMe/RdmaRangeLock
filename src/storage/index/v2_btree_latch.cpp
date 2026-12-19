@@ -567,6 +567,12 @@ void BTreeLatch::scan_range_into(const KeyRangeEnt& range, std::vector<KeyValue>
 
 bool BTreeLatch::visit_range_latched(const KeyRangeEnt& range,
                                       const IndexRangeVisitor& visitor) const {
+    return visit_range_with_predecessor(range,visitor,nullptr);
+}
+
+bool BTreeLatch::visit_range_with_predecessor(const KeyRangeEnt& range,
+        const IndexRangeVisitor& visitor, IndexKeyNeighbors* lower) const {
+    if (lower) *lower={};
     if (range.empty() || !range.valid()) return true;
     std::shared_lock<std::shared_mutex> root_lock(root_guard_);
     if (root_ == nullptr)
@@ -577,7 +583,7 @@ bool BTreeLatch::visit_range_latched(const KeyRangeEnt& range,
     while (!page->is_leaf) {
         Page* child = range.has_start
             ? page->children[static_cast<std::size_t>(
-                  (duplicates_.load(std::memory_order_relaxed)
+                  (lower || duplicates_.load(std::memory_order_relaxed)
                        ? std::lower_bound(page->keys.begin(), page->keys.end(), range.StartKey)
                        : std::upper_bound(page->keys.begin(), page->keys.end(), range.StartKey)) -
                   page->keys.begin())].get()
@@ -594,6 +600,25 @@ bool BTreeLatch::visit_range_latched(const KeyRangeEnt& range,
             ? std::lower_bound(page->keys.begin(), page->keys.end(), range.StartKey)
             : std::upper_bound(page->keys.begin(), page->keys.end(), range.StartKey);
         first = static_cast<std::size_t>(position - page->keys.begin());
+    }
+
+    // Descending left on equality keeps the strict predecessor on this
+    // leaf in the common case. Fall back after releasing the leaf latch
+    // for empty leaves or a start at the very beginning of a leaf.
+    if (lower && range.has_start) {
+        auto it=std::lower_bound(page->keys.begin(),page->keys.end(),range.StartKey);
+        if (it!=page->keys.begin()) {
+            lower->has_predecessor=true;
+            lower->predecessor=*(it-1);
+        } else {
+            page_lock.unlock();
+            root_lock.unlock();
+            IndexKeyNeighbors n;
+            if (!key_neighbors(range.StartKey,n)) return false;
+            lower->has_predecessor=n.has_predecessor;
+            lower->predecessor=n.predecessor;
+            return visit_range_latched(range,visitor);
+        }
     }
 
     while (page != nullptr) {

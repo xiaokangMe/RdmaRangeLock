@@ -571,6 +571,12 @@ target_compile_options(rrl_leaf_range_kvl_test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME rrl_leaf_range_kvl_test COMMAND rrl_leaf_range_kvl_test)
 set_tests_properties(rrl_leaf_range_kvl_test PROPERTIES TIMEOUT 120)
 
+add_executable(rrl_deneva_phantom_test test/deneva_phantom_test.cpp)
+target_link_libraries(rrl_deneva_phantom_test PRIVATE rrl_leaf_range_kvl)
+target_compile_options(rrl_deneva_phantom_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME rrl_deneva_phantom_test COMMAND rrl_deneva_phantom_test)
+set_tests_properties(rrl_deneva_phantom_test PROPERTIES TIMEOUT 120)
+
 target_link_libraries(rrl_system_standalone PUBLIC rrl_aries_kvl rrl_leaf_range_kvl)
 
 # Lomet VLDB 1993 KRL modes and Graefe TODS 2010 orthogonal key/gap modes.

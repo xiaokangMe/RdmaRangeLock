@@ -27,7 +27,8 @@ enum class Stop { Less, LessEqual, Equal };
 // Strict: brief leaf S/X plus commit-time leaf version validation (OCC).
 // ReadCommitted: a scan skips uncommitted keys and commit does not revalidate;
 // committed rows are never dirty-read, but concurrent inserts are not blocked.
-enum class Isolation { Strict2PL, Strict, ReadCommitted };
+// LatchOnly is a measurement baseline without transaction isolation.
+enum class Isolation { Strict2PL, Strict, ReadCommitted, LatchOnly };
 // Transaction-duration key-slot conflict handling.
 //   NoWait   : abort the requester immediately.
 //   WaitDie  : older requester waits, younger aborts.
@@ -38,7 +39,7 @@ enum class WaitPolicy { NoWait, WaitDie, WoundWait };
 //   Single: leaf/range S/X only (RDMA_SINGLE_RANGE_LOCK).
 //   Double: leaf/range S/X plus per-row S/X (RDMA_DOUBLE_RANGE_LOCK).
 // Middle fixes ONE granularity per index. Mixed choices require intent locks.
-enum class Granularity { Single, Double, Middle };
+enum class Granularity { Single, Double, Middle, Adaptive, AdaptiveGap };
 
 struct Entry {
     idx_key_t key{0};
@@ -50,6 +51,12 @@ struct Entry {
 };
 
 struct Metrics {
+    unsigned failure_ns=0, word_ns=0;
+    std::uint64_t gap_reads=0, gap_writes=0, gap_words=0, gap_write_words=0, leaf_is=0, leaf_ix=0;
+    std::uint64_t adaptive_is{0};
+    std::uint64_t adaptive_ix{0};
+    std::uint64_t adaptive_fallbacks{0};
+
     std::uint64_t parent_s_acquires{0}, parent_x_acquires{0};
     std::uint64_t leaf_s_acquires{0};
     std::uint64_t leaf_x_acquires{0};
@@ -109,7 +116,7 @@ public:
     explicit Index(std::size_t order = 128, Isolation isolation = Isolation::Strict,
                    WaitPolicy policy = WaitPolicy::NoWait,
                    std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(100),
-                   Granularity granularity = Granularity::Single);
+                   Granularity granularity = Granularity::Single, unsigned workers = 1);
     ~Index();
     Index(const Index&) = delete;
     Index& operator=(const Index&) = delete;
@@ -131,6 +138,7 @@ public:
     std::size_t size() const;
     std::size_t height() const;
     Metrics metrics() const;
+    void observe_failure(std::uint64_t ns);
     bool wounded(const Transaction&) const;
 private:
     std::unique_ptr<Impl> impl_;

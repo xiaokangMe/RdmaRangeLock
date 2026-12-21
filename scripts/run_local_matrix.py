@@ -27,10 +27,13 @@ LOCAL_PROTOCOLS = (
     "griffin-ppl",
 )
 ADAPTER_PROTOCOLS = (
+    "deneva-lock-free",
     "aries-kvl",
     "deneva-single-range-lock",
     "deneva-double-range-lock",
     "deneva-middle-range-lock",
+    "deneva-adaptive-range-lock",
+    "deneva-adaptive-gap",
 )
 WAIT_POLICIES = ("no-wait", "wait-die", "wound-wait")
 WORKLOADS = ("ycsb-a", "ycsb-e", "ycsb-e-skew")
@@ -110,7 +113,7 @@ def csv_row(output: str) -> dict[str, str]:
         lock_acquires = metrics.get("lock_requests", 0)
         if protocol == "leaf-range-kvl" or protocol.startswith("deneva-"):
             lock_acquires = sum(metrics.get(key, 0) for key in
-                                ("leaf_s_acquires", "leaf_x_acquires", "parent_s_acquires", "parent_x_acquires", "key_acquires"))
+                                ("leaf_s_acquires", "leaf_x_acquires", "parent_s_acquires", "parent_x_acquires", "adaptive_is", "adaptive_ix", "leaf_is", "leaf_ix", "gap_reads", "gap_writes", "key_acquires"))
         scans = int(measurement.get("committed_scans", 0))
         inserts = int(measurement.get("committed_inserts", 0))
         rows = int(measurement.get("committed_scan_rows", 0))
@@ -118,6 +121,7 @@ def csv_row(output: str) -> dict[str, str]:
             "workload": "ycsb-e",
             "index": "v2",
             "cc": protocol,
+            "isolation": str(result.get("isolation", "")),
             "stream_keys_wait": result.get("stream_keys_wait", "unknown"),
             "threads": str(result.get("threads", "")),
             "transactions": str(attempts),
@@ -138,7 +142,7 @@ def csv_row(output: str) -> dict[str, str]:
             "lock_acquires": str(lock_acquires),
             **{key: str(metrics.get(key, "")) for key in (
                 "leaf_s_acquires", "leaf_x_acquires", "parent_s_acquires", "parent_x_acquires",
-                "key_acquires", "row_s_acquires", "row_x_acquires", "leaf_conflicts", "internal_splits", "splits")},
+                "adaptive_is", "adaptive_ix", "adaptive_fallbacks", "leaf_is", "leaf_ix", "gap_reads", "gap_writes", "gap_words", "gap_write_words", "key_acquires", "row_s_acquires", "row_x_acquires", "leaf_conflicts", "internal_splits", "splits")},
             "lock_conflicts": str(measurement.get("conflicts", 0) + measurement.get("deadlocks", 0) + measurement.get("timeouts", 0)),
             "elapsed_ns": str(window_ns),
             "throughput_committed_txn_s": str(measurement["tps"]),

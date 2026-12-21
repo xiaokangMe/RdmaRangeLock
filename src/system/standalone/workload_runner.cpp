@@ -93,8 +93,11 @@ static int run(int argc, char** argv) {
         cc == "deneva-double-range-lock" ||
         cc == "deneva-double-leaf-range-kvl";
     const bool deneva_middle = cc == "deneva-middle-range-lock";
-    if (deneva_single || deneva_double || deneva_middle)
-        return run_leaf_range_kvl_adapter(trace, config, policy, order, deneva_double, official_stream.get(), deneva_middle, spin_keys);
+    const bool gap = cc == "deneva-adaptive-gap";
+    const bool adaptive = gap || cc == "deneva-adaptive-range-lock";
+    const bool latch_only = cc == "deneva-lock-free";
+    if (deneva_single || deneva_double || deneva_middle || adaptive || latch_only)
+        return run_leaf_range_kvl_adapter(trace, config, policy, order, deneva_double, official_stream.get(), deneva_middle, spin_keys, adaptive, latch_only, gap);
     if(hot_schedule) {
         std::unordered_map<idx_key_t,std::size_t> write_frequency;
         for(const auto& txn:trace.transactions())for(const auto& op:txn.operations)

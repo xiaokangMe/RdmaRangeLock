@@ -36,13 +36,12 @@ struct Op {
 };
 using Trace = std::vector<std::vector<Op>>;
 
-std::vector<Op> convert_transaction(const rrl::TransactionTrace& source) {
-    std::vector<Op> operations;
+void convert_transaction(const rrl::TransactionTrace& source, std::vector<Op>& operations) {
+    operations.clear();
     operations.reserve(source.operations.size());
     for(const auto& operation:source.operations)
         operations.push_back({operation.kind==rrl::OperationKind::Insert,
                               operation.key,operation.end_key,operation.value});
-    return operations;
 }
 Trace convert_trace(const rrl::WorkloadTrace& source) {
     Trace trace;
@@ -63,7 +62,7 @@ Trace convert_trace(const rrl::WorkloadTrace& source) {
 }
 
 
-struct Stats {
+struct alignas(64) Stats {
     std::uint64_t commits = 0, late_commits = 0, attempts = 0;
     std::uint64_t aborted = 0, late_aborts = 0;
     std::uint64_t conflicts = 0, exhausted = 0, unfinished = 0, errors = 0;
@@ -108,18 +107,20 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                 auto& s = local[id];
                 std::size_t pos = id;
                 std::vector<Entry> scan_rows;
+                std::vector<Op> streamed_operations;
                 rrl::run_transactions(stream,id,deadline,[]{return true;},[&](const rrl::TransactionTrace* request) {
-                    std::vector<Op> streamed_operations;
                     const std::vector<Op>* operations=nullptr;
                     if(request) {
-                    streamed_operations=convert_transaction(*request);
+                        convert_transaction(*request,streamed_operations);
                         operations=&streamed_operations;
                     } else operations=&trace[pos];
                     const auto& ops=*operations;
-                    const auto rid_base = rid.fetch_add(ops.size(), std::memory_order_relaxed);
+                    // Read-only requests never publish a RID.
+                    const auto rid_base = ops.size()==1 && !ops.front().insert ? 0 :
+                        rid.fetch_add(ops.size(), std::memory_order_relaxed);
                     bool done = false, committed = false;
                     unsigned attempts = 0;
-                    rrl::AttemptWindow{deadline,c.max_attempts}.run([&](std::uint64_t, Clock::time_point) {
+                    rrl::AttemptWindow{deadline,c.max_attempts}.run([&](std::uint64_t, Clock::time_point started) {
                         ++attempts;
                         auto tx = index.begin(request ? request->txn_id : ages[pos]);
                         ++s.attempts;
@@ -182,7 +183,12 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                         }
                         if (index.abort(*tx) != Status::Ok)
                             throw std::runtime_error("abort failed");
-                        if (Clock::now() < deadline) ++s.aborted; else ++s.late_aborts;
+                        const auto ended=Clock::now();
+                        if (ended < deadline) {
+                            ++s.aborted;
+                            if (status==Status::Conflict && !expired)
+                                index.observe_failure(std::chrono::duration_cast<std::chrono::nanoseconds>(ended-started).count());
+                        } else ++s.late_aborts;
                         if (status == Status::Conflict) ++s.conflicts;
                         else if (status != Status::Ok) {
                             ++s.errors;
@@ -240,7 +246,7 @@ void stats_json(const Stats& s) {
 int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
                                        const rrl::WorkloadConfig& workload,
                                        const rrl::PolicyRunConfig& policy,
-                                       std::size_t order, bool double_range, rrl::OfficialYcsbEStream* stream, bool middle, bool spin_keys) try {
+                                       std::size_t order, bool double_range, rrl::OfficialYcsbEStream* stream, bool middle, bool spin_keys, bool adaptive, bool latch_only, bool gap) try {
     Config c;
     c.keys = workload.key_count;
     c.trace_txns = workload.transaction_count;
@@ -255,21 +261,23 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     c.warmup = static_cast<double>(policy.warmup_seconds);
     c.duration = static_cast<double>(workload.duration_seconds);
     if (c.duration <= 0) throw std::invalid_argument("leaf-range KVL requires --duration");
-    c.isolation = "strict-2pl";
+    c.isolation = latch_only ? "latch-only" : "strict-2pl";
     c.wait_policy = policy.wait_policy == rrl::WaitPolicy::WaitDie ? "wait-die" :
                     policy.wait_policy == rrl::WaitPolicy::WoundWait ? "wound-wait" : "no-wait";
     auto trace = convert_trace(shared_trace);
     std::uint64_t trace_inserts = 0;
     for (const auto& tx : trace)
         for (const auto& op : tx) trace_inserts += op.insert;
-    const auto isolation = leaf::Isolation::Strict2PL;
+    const auto isolation = latch_only ? leaf::Isolation::LatchOnly : leaf::Isolation::Strict2PL;
     const auto wait_policy = policy.wait_policy == rrl::WaitPolicy::WaitDie ? leaf::WaitPolicy::WaitDie :
         policy.wait_policy == rrl::WaitPolicy::WoundWait ? leaf::WaitPolicy::WoundWait : leaf::WaitPolicy::NoWait;
     leaf::Index index(c.order, isolation, wait_policy,
                       std::chrono::milliseconds(c.wait_timeout_ms),
+                      gap ? leaf::Granularity::AdaptiveGap :
+                      adaptive ? leaf::Granularity::Adaptive :
                       middle ? leaf::Granularity::Middle :
                       double_range ? leaf::Granularity::Double
-                                   : leaf::Granularity::Single);
+                                   : leaf::Granularity::Single, c.threads);
     const auto load_start = Clock::now();
     std::vector<leaf::Entry> batch;
     batch.reserve(4096);
@@ -295,10 +303,14 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     if (!index.validate() || final_size != warm_size + measure.inserts + measure.late_inserts ||
         after.live_leaf_locks != 0)
         throw std::runtime_error("measurement validation/accounting failed");
-    const char* algorithm = middle ? "deneva-middle-range-lock" : double_range ? "deneva-double-range-lock"
+    if (latch_only && (after.leaf_s_acquires || after.leaf_x_acquires || after.parent_s_acquires ||
+        after.parent_x_acquires || after.key_acquires || after.row_s_acquires || after.row_x_acquires ||
+        after.adaptive_is || after.adaptive_ix || after.peak_leaf_locks))
+        throw std::runtime_error("transaction lock acquired in Deneva baseline");
+    const char* algorithm = latch_only ? "deneva-lock-free" : gap ? "deneva-adaptive-gap" : adaptive ? "deneva-adaptive-range-lock" : middle ? "deneva-middle-range-lock" : double_range ? "deneva-double-range-lock"
                                          : "deneva-single-range-lock";
     std::cout << std::setprecision(12)
-              << "{\"algorithm\":\"" << algorithm << "\",\"isolation\":\"strict-2pl\""
+              << "{\"algorithm\":\"" << algorithm << "\",\"isolation\":\"" << c.isolation << "\""
               << ",\"wait_policy\":\"" << c.wait_policy << "\",\"theta\":" << c.theta
               << ",\"keys\":" << c.keys << ",\"threads\":" << c.threads
               << ",\"configured_txns\":" << c.trace_txns
@@ -315,6 +327,17 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     stats_json(measure);
     std::cout << ",\"metrics\":{\"leaf_s_acquires\":"
               << after.leaf_s_acquires - before.leaf_s_acquires
+              << ",\"adaptive_is\":" << after.adaptive_is - before.adaptive_is
+              << ",\"adaptive_ix\":" << after.adaptive_ix - before.adaptive_ix
+              << ",\"adaptive_fallbacks\":" << after.adaptive_fallbacks - before.adaptive_fallbacks
+              << ",\"gap_reads\":" << after.gap_reads - before.gap_reads
+              << ",\"gap_writes\":" << after.gap_writes - before.gap_writes
+              << ",\"gap_words\":" << after.gap_words - before.gap_words
+              << ",\"failure_ns\":" << after.failure_ns
+              << ",\"word_ns\":" << after.word_ns
+              << ",\"gap_write_words\":" << after.gap_write_words - before.gap_write_words
+              << ",\"leaf_is\":" << after.leaf_is - before.leaf_is
+              << ",\"leaf_ix\":" << after.leaf_ix - before.leaf_ix
               << ",\"parent_s_acquires\":" << after.parent_s_acquires - before.parent_s_acquires
               << ",\"parent_x_acquires\":" << after.parent_x_acquires - before.parent_x_acquires
               << ",\"leaf_x_acquires\":" << after.leaf_x_acquires - before.leaf_x_acquires

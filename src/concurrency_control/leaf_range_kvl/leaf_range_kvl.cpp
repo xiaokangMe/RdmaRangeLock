@@ -1,11 +1,14 @@
 #include "storage/index/clustered_page.h"
 #include "concurrency_control/leaf_range_kvl/leaf_range_kvl.h"
 #include "common/scope_timer.h"
+#include "concurrency_control/leaf_range_kvl/three_level_cost.h"
+#include "concurrency_control/leaf_range_kvl/packed_gaps.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <limits>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -48,9 +51,15 @@ struct LockedRid {
     std::uint64_t value;
     RidLock* lock{nullptr};
 };
+constexpr std::uint64_t kIS=1ull<<48, kIX=1ull<<32;
+constexpr std::uint64_t maskIX=0xffffull<<32, maskS=0xffffull<<16;
 struct LeafLockState {
+    std::unique_ptr<PackedGaps> gaps;
     std::atomic<std::uint64_t> commit_version{0};
     std::atomic<std::uint64_t> intent_lock{0};
+    bool has_duplicates=false; // conservative under page latch
+    // Advisory only: Adaptive's threshold/samples, or two AdaptiveGap expected losses.
+    std::atomic<std::uint64_t> scan_policy{0};
 };
 using Page = storage::ClusteredPage<Entry, LockedRid, LeafLockState>;
 
@@ -92,11 +101,62 @@ struct Index::Transaction::State {
     };
     std::vector<HeldLock> locks;
     std::vector<Entry> undo; // insert-only undo log
+    bool loading=false;
+    struct GapHold { std::atomic<std::uint64_t>* word; std::uint64_t delta; };
+    // Ordinary inserts touch one or two words. Only longer batches spill.
+    GapHold inline_gaps[2];
+    std::vector<GapHold> extra_gaps;
+    unsigned gap_count=0;
+    bool sample_words=false;
+    std::uint64_t acquire_time=0;
+    void reserve_gaps(unsigned additional) {
+        const auto n=gap_count+additional;
+        if (n>2 && n-2>extra_gaps.capacity())
+            extra_gaps.reserve(std::max<std::size_t>(n-2,2*extra_gaps.capacity()));
+    }
+    void remember_gap(GapHold h) {
+        if (gap_count<2) inline_gaps[gap_count]=h;
+        else extra_gaps.push_back(h);
+        ++gap_count;
+    }
+    void release_gaps() {
+        auto release=[](const GapHold& g) { g.word->fetch_sub(g.delta,std::memory_order_release); };
+        for (const auto& g:extra_gaps) release(g);
+        for (unsigned i=0;i<std::min(gap_count,2u);++i) release(inline_gaps[i]);
+        extra_gaps.clear();
+        gap_count=0;
+    }
+    std::uint64_t gap_reads=0, gap_writes=0, gap_write_words=0, leaf_is=0, leaf_ix=0;
     struct HeldLeaf {
         Page* page;
         bool exclusive;
+        std::uint64_t intent=0;
     };
-    std::vector<HeldLeaf> held_leaves; // Strict2PL: S/X held until commit
+    // Usually one parent or a parent plus one leaf. Preserve continuous
+    // iteration and reverse release when a scan spills to more pages.
+    struct HeldPages {
+        HeldLeaf local[2];
+        std::vector<HeldLeaf> spill;
+        unsigned used=0;
+        bool empty() const { return !used; }
+        HeldLeaf* begin() { return used<=2 ? local : spill.data(); }
+        HeldLeaf* end() { return begin()+used; }
+        auto rbegin() { return std::make_reverse_iterator(end()); }
+        auto rend() { return std::make_reverse_iterator(begin()); }
+        HeldLeaf& back() { return begin()[used-1]; }
+        void push_back(HeldLeaf h) {
+            if (used<2) local[used]=h;
+            else {
+                if (used==2) {
+                    spill.reserve(4);
+                    spill.assign(local,local+2);
+                }
+                spill.push_back(h);
+            }
+            ++used;
+        }
+        void clear() { used=0; spill.clear(); }
+    } held_leaves;
 };
 
 struct Index::Impl {
@@ -142,16 +202,23 @@ struct Index::Impl {
             return result;
         }
     } pages;
-    std::atomic<std::uint64_t> scan_ns{0};
-    std::atomic<std::uint64_t> insert_ns{0};
-    std::atomic<std::uint64_t> lock_ns{0};
-    std::atomic<std::uint64_t> release_ns{0};
+    // Timing and event totals are additive. Stripe these for every layout;
+    // the live/peak gauges remain global and exact.
+    struct alignas(64) WorkerTotals {
+        std::atomic<std::uint64_t> scan_ns{0}, insert_ns{0}, lock_ns{0}, release_ns{0};
+        std::atomic<std::uint64_t> parent_s{0}, parent_x{0}, is{0}, ix{0};
+    };
+    WorkerTotals totals[128];
+    WorkerTotals& local_totals() {
+        static std::atomic<unsigned> next{0};
+        static thread_local const unsigned slot=next.fetch_add(1,std::memory_order_relaxed)%128;
+        return totals[slot];
+    }
     std::atomic<std::uint64_t> tree_latch_wait_ns{0};
     Page* root;
     std::shared_mutex tree_latch;
     std::atomic<txnid_t> next_txn{1};
     std::atomic<std::size_t> records{0};
-    std::atomic<std::uint64_t> parent_s{0}, parent_x{0};
     std::atomic<std::uint64_t> s_acquires{0}, x_acquires{0}, leaf_conflicts{0};
     std::atomic<std::uint64_t> key_acquires{0}, key_conflicts{0}, key_waits{0}, wounds{0};
     std::atomic<std::uint64_t> row_s_acquires{0}, row_x_acquires{0}, row_conflicts{0};
@@ -163,14 +230,39 @@ struct Index::Impl {
     std::atomic<std::size_t> lock_next{0};
 
     using State = Transaction::State;
+    struct alignas(64) GapCounters {
+        std::atomic<std::uint64_t> reads{0}, writes{0}, words{0}, write_words{0}, is{0}, ix{0};
+    };
+    std::unique_ptr<GapCounters[]> gap_stats;
+    GapCounters& local_gap_stats() {
+        static std::atomic<unsigned> next{0};
+        static thread_local const unsigned slot=next.fetch_add(1,std::memory_order_relaxed)%128;
+        return gap_stats[slot];
+    }
+    bool packed() const { return granularity==Granularity::AdaptiveGap; }
+    bool adaptive() const {
+        return granularity==Granularity::Adaptive || packed();
+    }
+    using Cost=ThreeLevelCost;
+    using Tick=std::chrono::steady_clock;
+    alignas(64) std::atomic<unsigned> failure_ns{Cost::prior_abort};
+    alignas(64) std::atomic<unsigned> word_ns{Cost::prior_word};
+    unsigned workers=1;
+    std::atomic<std::uint64_t> adaptive_fallbacks{0};
+
 
     explicit Impl(std::size_t o, Isolation iso, WaitPolicy p, Granularity g,
                   std::chrono::milliseconds t)
         : order(o), isolation(iso), policy(p), granularity(g), wait_timeout(t),
-          lock_arena(new RidLock[kLockArena]) {
+          lock_arena(iso==Isolation::LatchOnly ? nullptr : new RidLock[kLockArena]) {
+        if (iso==Isolation::LatchOnly && (g!=Granularity::Single || p!=WaitPolicy::NoWait))
+            throw std::invalid_argument("Latch-only baseline requires Single layout and no-wait");
         if (o < 4) throw std::invalid_argument("leaf-range KVL order >= 4 required");
         if (middle() && iso != Isolation::Strict2PL)
             throw std::invalid_argument("Deneva Middle requires strict 2PL");
+        if (packed() && o > PackedGaps::capacity)
+            throw std::invalid_argument("deneva-adaptive-gap requires order <= 128");
+        if (packed()) gap_stats=std::make_unique<GapCounters[]>(128);
         root = make_page(true);
     }
 
@@ -188,6 +280,7 @@ struct Index::Impl {
     Page* make_page(bool leaf) {
         auto page = std::make_unique<Page>();
         page->leaf = leaf;
+        if (leaf && packed()) page->gaps=std::make_unique<PackedGaps>();
         page->keys.reserve(order);
         page->children.reserve(order + 1);
         return pages.publish(std::move(page));
@@ -196,6 +289,7 @@ struct Index::Impl {
     Page* page_by_id(std::uint64_t id) const { return pages.get(id); }
 
     std::size_t leaf_size(const Page* page) const {
+        if (!page->has_duplicates) return page->clusters.size();
         std::size_t count = 0;
         for (const auto& cluster : page->clusters) count += cluster.rids.size();
         return count;
@@ -212,7 +306,11 @@ struct Index::Impl {
     // Split at a RID boundary, even when both halves share a key.
     // Move whole clusters except for the one containing the boundary.
     Entry split_leaf_records(Page* left, Page* right) {
-        return left->split_records_into(*right, leaf_size(left));
+        right->has_duplicates=left->has_duplicates;
+        auto separator=left->split_records_into(*right, leaf_size(left));
+        // Left can have a fragmented directory. Right is freshly allocated.
+        if (packed()) left->gaps->reset_directory();
+        return separator;
     }
 
     Entry leaf_at(const Page* page, std::size_t key_slot, std::size_t rid_slot) const {
@@ -230,7 +328,7 @@ struct Index::Impl {
     }
 
     bool middle() const {
-        return granularity == Granularity::Middle;
+        return granularity == Granularity::Middle || adaptive();
     }
 
     // The offline builder can reparent children. Readers holding only
@@ -243,14 +341,14 @@ struct Index::Impl {
     }
 
     Status lock_leaf(Page* page, bool write, bool parent = false) {
-        ScopeNs lock_timer(lock_ns);
+        ScopeNs lock_timer(local_totals().lock_ns);
         if (write) {
             std::uint64_t expected = 0;
             if (!page->intent_lock.compare_exchange_strong(expected, kLeafX)) {
                 ++leaf_conflicts;
                 return Status::Conflict;
             }
-            ++(parent ? parent_x : x_acquires);
+            ++(parent ? local_totals().parent_x : x_acquires);
         } else {
             // Atomic S add only while no X bit is present. fetch_add followed
             // by a check races with an X release store(0) and can lose the S
@@ -266,7 +364,7 @@ struct Index::Impl {
                         std::memory_order_acquire))
                     break;
             }
-            ++(parent ? parent_s : s_acquires);
+            ++(parent ? local_totals().parent_s : s_acquires);
         }
         const auto live = ++held_locks;
         auto peak = peak_locks.load(std::memory_order_relaxed);
@@ -291,7 +389,7 @@ struct Index::Impl {
     }
 
     void release_locks(State& tx) {
-        ScopeNs release_timer(release_ns);
+        ScopeNs release_timer(local_totals().release_ns);
         for (const auto& held : tx.locks) {
             if (held.exclusive) held.lock->owner.store(0, std::memory_order_release);
             else held.lock->readers.fetch_sub(1, std::memory_order_acq_rel);
@@ -307,12 +405,13 @@ struct Index::Impl {
             (!write || tx.held_leaves.back().exclusive)) return Status::Ok;
         for (auto& held : tx.held_leaves) {
             if (held.page != page) continue;
+            if (held.intent) return Status::Conflict;
             if (held.exclusive || !write) return Status::Ok;
             // Upgrade without opening a window in which another writer can enter.
             std::uint64_t expected = kLeafS;
             if (page->intent_lock.compare_exchange_strong(expected, kLeafX)) {
                 held.exclusive = true;
-                ++(parent ? parent_x : x_acquires);
+                ++(parent ? local_totals().parent_x : x_acquires);
                 return Status::Ok;
             }
             ++leaf_conflicts;
@@ -324,13 +423,278 @@ struct Index::Impl {
     }
 
     void release_held_leaves(State& tx) {
-        ScopeNs release_timer(release_ns);
-        for (auto& held : tx.held_leaves) unlock_leaf(held.page, held.exclusive);
+        ScopeNs release_timer(local_totals().release_ns);
+        if (packed() && (tx.leaf_is || tx.leaf_ix)) {
+            // Undo has already restored the directory. Drop children before IX/IS.
+            const auto words=tx.gap_count;
+            const auto start=tx.sample_words?Tick::now():Tick::time_point{};
+            tx.release_gaps();
+            if (tx.sample_words && words && tx.acquire_time) {
+                const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Tick::now()-start).count();
+                Cost::observe(word_ns,(tx.acquire_time+ns)/words);
+            }
+            auto& counters=local_gap_stats();
+            if (words) counters.words.fetch_add(words,std::memory_order_relaxed);
+            if (tx.gap_reads) counters.reads.fetch_add(tx.gap_reads,std::memory_order_relaxed);
+            if (tx.gap_write_words) counters.write_words.fetch_add(tx.gap_write_words,std::memory_order_relaxed);
+            if (tx.gap_writes) counters.writes.fetch_add(tx.gap_writes,std::memory_order_relaxed);
+            if (tx.leaf_is) counters.is.fetch_add(tx.leaf_is,std::memory_order_relaxed);
+            if (tx.leaf_ix) counters.ix.fetch_add(tx.leaf_ix,std::memory_order_relaxed);
+        }
+        if (adaptive()) {
+            for (auto i=tx.held_leaves.rbegin(); i!=tx.held_leaves.rend(); ++i) {
+                if(i->intent) {
+                    i->page->intent_lock.fetch_sub(i->intent,std::memory_order_release);
+                    --held_locks;
+                } else unlock_leaf(i->page,i->exclusive);
+            }
+        } else for (auto& held : tx.held_leaves) unlock_leaf(held.page, held.exclusive);
         tx.held_leaves.clear();
     }
 
-    Status lock_tx(State& tx, Page* page, bool write) {
-        if (granularity == Granularity::Middle) {
+    // Price a page using local incompatibility samples, not the global write mix.
+    unsigned cached_loss(Page* page,std::uint64_t v,bool write,bool leaf) {
+        const bool clash=write ? v!=0 : (v&(maskIX|0xffffu))!=0;
+        const bool update=Cost::sample();
+        return Cost::loss(page->scan_policy,write,clash,leaf,
+                          update?failure_ns.load(std::memory_order_relaxed):0,update);
+    }
+
+    // Count intersected leaves only when the lower bound cannot decide.
+    // A failed latch probe is advisory: conservatively descend.
+    unsigned span(Page* parent,Page* page,idx_key_t end) {
+        std::shared_lock<std::shared_mutex> view(parent->latch,std::try_to_lock);
+        if(!view || parent_of(page)!=parent) return 0;
+        auto it=std::find(parent->children.begin(),parent->children.end(),page);
+        if(it==parent->children.end()) return 0;
+        const auto first=std::size_t(it-parent->children.begin());
+        const auto last=parent->child_slot(Entry{end-1,UINT64_MAX,0},less);
+        return last<first?0:static_cast<unsigned>(last-first+1);
+    }
+
+    struct LeafPlan {
+        std::uint64_t masks[PackedGaps::words];
+        unsigned used=0;
+        bool ready=false, gap=false, fresh=false;
+        std::uint64_t cost=0;
+    };
+
+    // Build masks once under the leaf latch. Unused mask entries are never read.
+    void plan_leaf(LeafPlan& plan,Page* page,bool write,idx_key_t end,
+                   std::size_t first,const Entry* insert,std::uint64_t v) {
+        auto& block=*page->gaps;
+        const auto count=page->clusters.size();
+        const auto rates=Cost::rates(write);
+        const auto loss=cached_loss(page,v,write,true);
+        const auto whole=Cost::leaf_cost(rates,loss);
+        const bool forced=write ? v!=0 : (v&maskIX)!=0;
+        const auto price=word_ns.load(std::memory_order_relaxed);
+        plan.ready=true;
+        plan.cost=whole;
+        if(!forced && whole<=rates.leaf_intent+price) return;
+        auto select=[&](unsigned pos) {
+            const auto slot=block.slots[pos];
+            const unsigned i=slot/8,bit=1u<<i;
+            if (!(plan.used&bit)) plan.masks[i]=0;
+            plan.masks[i]|=PackedGaps::lane(slot);
+            plan.used|=bit;
+        };
+        unsigned slots=1;
+        if (write) {
+            select(first);
+            plan.fresh=first==count || page->clusters[first].key!=insert->key;
+            if(plan.fresh) {
+                // A normal insert always has a spare; full leaves take split X.
+                block.choose_spare(first,count);
+                select(count+1);
+            }
+        } else {
+            const auto last=end?page->cluster_slot(end,std::less<idx_key_t>{}):count;
+            slots=static_cast<unsigned>(last-first+1);
+            for (auto i=first;i<=last;++i) select(i);
+        }
+        const auto gaps=Cost::gap_cost(rates,loss,slots,count+1,__builtin_popcount(plan.used),price);
+        plan.gap=forced || gaps<whole;
+        if (plan.gap) plan.cost=gaps;
+    }
+
+    // Parent and child share the same cost unit. No based-on-cost decision
+    // grants a lock: the compatibility CAS below remains authoritative.
+    bool descend_for_cost(Page* parent,Page* page,bool write,idx_key_t end,
+                          const Entry* insert,std::size_t& first,LeafPlan& plan,std::uint64_t v) {
+        const auto rates=Cost::rates(write);
+        const auto whole=Cost::page_cost(rates,cached_loss(parent,v,write,false));
+        if (write?v!=0:(!end || (v&(maskIX|0xffffu)))) return true;
+        const auto lower=Cost::min_child(rates);
+        if (whole<=Cost::descend(rates,lower,1)) return false;
+        const unsigned n=write?1:span(parent,page,end);
+        if (!n) return true;
+        if (whole<=Cost::descend(rates,lower,n)) return false;
+        if(write) first=page->cluster_slot(insert->key,std::less<idx_key_t>{});
+        plan_leaf(plan,page,write,end,first,insert,page->intent_lock.load(std::memory_order_relaxed));
+        return Cost::descend(rates,plan.cost,n)<whole;
+    }
+
+    // Sample once per ~8 first visits, refresh after 32 accepted observations.
+    // A missed CAS only drops feedback. Never spin or wait for a policy refresh.
+    std::uint32_t scan_threshold(Page* p,bool write) const {
+        constexpr unsigned period=32;
+        static thread_local std::uint32_t rng=[] {
+            static std::atomic<std::uint32_t> seeds{1};
+            return seeds.fetch_add(1,std::memory_order_relaxed)*2654435761u;
+        }();
+        rng^=rng<<13; rng^=rng>>17; rng^=rng<<5;
+        auto old=p->scan_policy.load(std::memory_order_relaxed);
+        const auto cached=static_cast<std::uint32_t>(old);
+        if(rng&7u) return cached;
+        const unsigned samples=((old>>32)&0xffffu)+1;
+        const unsigned writes=(old>>48)+unsigned(write);
+        std::uint64_t next;
+        if(samples<period) {
+            next=cached | (std::uint64_t(samples)<<32) | (std::uint64_t(writes)<<48);
+        } else {
+            // .67, 32 workers, theta=0. Estimated excess aborts may exceed one.
+            // IS + n*leafS - parentS > loss*(1-n/fanout), no wait cost.
+            constexpr double parentS=1476.40, parentIS=1512.81, leafS=1784.24;
+            constexpr double abort_ns=4847.33, overlap=0.10;
+            const double loss=(workers-1)*overlap*writes/period*abort_ns;
+            const double numerator=loss+parentS-parentIS;
+            next=0;
+            if(numerator>=leafS) {
+                std::shared_lock<std::shared_mutex> view(p->latch,std::try_to_lock);
+                if(!view || p->children.empty()) return cached;
+                next=static_cast<std::uint32_t>(numerator/(leafS+loss/p->children.size()));
+            }
+        }
+        if(!p->scan_policy.compare_exchange_strong(old,next,std::memory_order_relaxed))
+            return static_cast<std::uint32_t>(old);
+        return static_cast<std::uint32_t>(next);
+    }
+
+    bool prefer_parent(Page* p,Page* leaf,idx_key_t end,std::uint32_t threshold) {
+        if(!end) return false;
+        if(!threshold) return true;
+        std::shared_lock<std::shared_mutex> view(p->latch,std::try_to_lock);
+        if(!view || parent_of(leaf)!=p || p->children.empty()) return false;
+        auto it=std::find(p->children.begin(),p->children.end(),leaf);
+        if(it==p->children.end()) return false;
+        const auto first=std::size_t(it-p->children.begin());
+        const auto last=p->child_slot(Entry{end-1,UINT64_MAX,0},less);
+        return last>=first && last-first+1>threshold;
+    }
+
+    // The caller holds the leaf latch, so the directory cannot move during
+    // selection. A failed batch stays in the transaction's undo/release list.
+    Status packed_leaf(State& tx, Page* page, bool write, idx_key_t end,
+                       std::size_t first,const Entry* insert,LeafPlan& plan) {
+        ScopeNs timer(local_totals().lock_ns);
+        auto conflict=[&] { ++leaf_conflicts; return Status::Conflict; };
+        auto v=page->intent_lock.load();
+        std::uint64_t mode;
+        for (;;) {
+            if ((v&0xffffu) || (write && (v&maskS))) return conflict();
+            if (!plan.ready) plan_leaf(plan,page,write,end,first,insert,v);
+            const bool forced=write?v!=0:(v&maskIX)!=0;
+            if (forced && !plan.gap) {
+                if (!plan.used) plan_leaf(plan,page,write,end,first,insert,v);
+                plan.gap=true;
+            }
+            mode=plan.gap?(write?kIX:kIS):(write?kLeafX:kLeafS);
+            if ((v&(mode*65535))==mode*65535) return conflict();
+            if (page->intent_lock.compare_exchange_weak(v,v+mode)) break;
+        }
+        tx.held_leaves.push_back({page,write&&!plan.gap,plan.gap?mode:0});
+        const auto live=++held_locks;
+        auto peak=peak_locks.load();
+        while(live>peak && !peak_locks.compare_exchange_weak(peak,live)) {}
+        if (!plan.gap) { ++(write?x_acquires:s_acquires); return Status::Ok; }
+        if (write) ++tx.leaf_ix; else ++tx.leaf_is;
+        auto& block=*page->gaps;
+        if(!tx.gap_count) tx.sample_words=Cost::sample() && Cost::sample();
+        tx.reserve_gaps(__builtin_popcount(plan.used));
+        const auto start=tx.sample_words?Tick::now():Tick::time_point{};
+        for (auto used=plan.used;used;used&=used-1) {
+            const auto i=__builtin_ctz(used);
+            auto& word=block.locks[i];
+            const auto mask=plan.masks[i];
+            if (!PackedGaps::acquire(word,mask,write)) {
+                tx.sample_words=false;
+                return conflict();
+            }
+            tx.remember_gap({&word,write?mask<<7:mask});
+            if(write) ++tx.gap_write_words;
+            (write?tx.gap_writes:tx.gap_reads)+=__builtin_popcountll(mask);
+        }
+        if(tx.sample_words)
+            tx.acquire_time+=std::chrono::duration_cast<std::chrono::nanoseconds>(Tick::now()-start).count();
+        if(write && plan.fresh) block.insert_before(first,page->clusters.size());
+        return Status::Ok;
+    }
+
+    Status adaptive_lock(State& tx,Page* page,bool write,idx_key_t end,
+                         std::size_t first,const Entry* insert,std::size_t* position) {
+        LeafPlan plan;
+        if (packed() && write && (!insert || !position || page->clusters.size()+1>=PackedGaps::capacity))
+            return Status::Invalid;
+        auto child=[&]() {
+            if (!packed()) return acquire_leaf(tx,page,write);
+            if (write) {
+                if (!plan.ready) first=page->cluster_slot(insert->key,std::less<idx_key_t>{});
+                *position=first;
+            }
+            return packed_leaf(tx,page,write,end,first,insert,plan);
+        };
+        Page* p=parent_of(page);
+        if(!p) return child();
+        for(auto it=tx.held_leaves.rbegin();it!=tx.held_leaves.rend();++it) {
+            if(it->page!=p) continue;
+            if(it->exclusive) return Status::Ok;
+            if(write && it->intent!=kIX) return Status::Conflict;
+            if(!it->intent) return Status::Ok;
+            return child();
+        }
+        auto v=p->intent_lock.load();
+        const bool fine=packed() && descend_for_cost(p,page,write,end,insert,first,plan,v);
+        const auto threshold=packed()?0:scan_threshold(p,write);
+        bool coarse=!write && !fine && !(v&maskIX) && prefer_parent(p,page,end,threshold);
+        bool whole=false;
+        std::uint64_t unit=0;
+        {
+            ScopeNs timer(local_totals().lock_ns);
+            for(;;) {
+                if((v&0xffffu) || (write && (v&maskS))) {
+                    ++leaf_conflicts;
+                    return Status::Conflict;
+                }
+                if(coarse && (v&maskIX)) { coarse=false; ++adaptive_fallbacks; }
+                // Parent X is legal only on an empty word. A racing intent
+                // makes this attempt fall back to IX, never overwrite the holder.
+                whole=packed() && write && !fine && v==0;
+                unit=whole?kLeafX:write?kIX:coarse?kLeafS:kIS;
+                if((v & (unit*65535))==unit*65535) return Status::Conflict;
+                if(!p->intent_lock.compare_exchange_weak(v,v+unit)) continue;
+                break;
+            }
+        }
+        tx.held_leaves.push_back({p,whole,(whole || coarse)?0:unit});
+        const auto live=++held_locks;
+        auto peak=peak_locks.load(std::memory_order_relaxed);
+        while(live>peak && !peak_locks.compare_exchange_weak(peak,live)) {}
+        auto& counters=local_totals();
+        if(whole) ++counters.parent_x;
+        else if(coarse) ++counters.parent_s;
+        else if(write) ++counters.ix;
+        else ++counters.is;
+        if(parent_of(page)!=p) { ++leaf_conflicts; return Status::Conflict; }
+        if (whole || coarse) return Status::Ok;
+        return child();
+    }
+
+    Status lock_tx(State& tx, Page* page, bool write,idx_key_t end=0,
+                   std::size_t first=0,const Entry* insert=nullptr,std::size_t* position=nullptr) {
+        if (isolation == Isolation::LatchOnly) return Status::Ok;
+        if(adaptive() && !tx.loading) return adaptive_lock(tx,page,write,end,first,insert,position);
+        if (middle()) {
             Page* parent = parent_of(page);
             if (!parent) return acquire_leaf(tx, page, write); // root is still a leaf
             const auto rc = acquire_leaf(tx, parent, write, true);
@@ -348,7 +712,7 @@ struct Index::Impl {
     }
 
     void unlock_tx(State&, Page* page, bool write) {
-        if (isolation != Isolation::Strict2PL) unlock_leaf(page, write);
+        if (isolation != Isolation::Strict2PL && isolation != Isolation::LatchOnly) unlock_leaf(page, write);
     }
 
     Status wait_lock(const State& tx, RidLock* lock) {
@@ -384,7 +748,7 @@ struct Index::Impl {
                 index.key_acquires.fetch_add(shared, std::memory_order_relaxed);
                 index.row_s_acquires.fetch_add(shared, std::memory_order_relaxed);
             }
-            if (ns) index.lock_ns.fetch_add(ns, std::memory_order_relaxed);
+            if (ns) index.local_totals().lock_ns.fetch_add(ns, std::memory_order_relaxed);
         }
         struct Timer {
             std::uint64_t& total;
@@ -480,7 +844,7 @@ struct Index::Impl {
     }
 
     void note_read(State& tx, Page* page) {
-        if (isolation == Isolation::Strict2PL) return;
+        if (isolation == Isolation::Strict2PL || isolation == Isolation::LatchOnly) return;
         const auto version = page->commit_version.load(std::memory_order_acquire);
         if (!tx.reads.empty() && tx.reads.back().page == page) return;
         for (const auto& read : tx.reads)
@@ -564,6 +928,12 @@ struct Index::Impl {
                 } else {
                     ++cluster;
                 }
+            }
+            // A miss also reads the gap up to the routing fence, even at EOF.
+            // Protect it before releasing the search latch or following next.
+            if (isolation == Isolation::Strict2PL && !have && cluster == clusters.end()) {
+                const auto gap = lock_tx(tx, first.page, false, 0, clusters.size());
+                if (gap != Status::Ok) return gap;
             }
             if (!have) {
                 if (cluster != clusters.end()) {
@@ -716,7 +1086,7 @@ struct Index::Impl {
             separator = parent->keys[mid];
             new_right->keys.assign(parent->keys.begin() + mid + 1, parent->keys.end());
             new_right->children.assign(parent->children.begin() + mid + 1, parent->children.end());
-            if (granularity == Granularity::Middle && new_right->children.front()->leaf)
+            if (middle() && new_right->children.front()->leaf)
                 protect_new(tx, new_right);
             for (auto* child_page : new_right->children) attach(child_page, new_right);
             parent->keys.resize(mid);
@@ -743,6 +1113,7 @@ struct Index::Impl {
         Hold copied_hold(copied, true);
         copied->keys = page->keys;
         copied->clusters = page->clusters;
+        copied->has_duplicates=page->has_duplicates;
         copied->children = page->children;
         attach(copied, root);
         copied->sm = true;
@@ -774,7 +1145,7 @@ struct Index::Impl {
             right->children.assign(copied->children.begin() + middle + 1, copied->children.end());
             copied->keys.resize(middle);
             copied->children.resize(middle + 1);
-            if (granularity == Granularity::Middle && copied->children.front()->leaf) {
+            if (this->middle() && copied->children.front()->leaf) {
                 protect_new(tx, copied);
                 protect_new(tx, right);
             }
@@ -843,6 +1214,7 @@ struct Index::Impl {
                         root->leaf = child->leaf;
                         root->keys = std::move(child->keys);
                         root->clusters = std::move(child->clusters);
+                        root->has_duplicates=child->has_duplicates;
                         root->children = std::move(child->children);
                         for (auto* grandchild : root->children) attach(grandchild, root);
                         if (root->leaf) {
@@ -866,10 +1238,10 @@ struct Index::Impl {
     }
 
     // The caller owns both the page latch and write permission.
-    Status put(State& tx, Page* leaf, Entry entry) {
+    Status put(State& tx, Page* leaf, Entry entry, std::size_t slot=SIZE_MAX) {
         note_write(tx, leaf);
-        auto cluster = std::lower_bound(leaf->clusters.begin(), leaf->clusters.end(), entry.key,
-            [](const Page::Cluster& item, idx_key_t key) { return item.key < key; });
+        if (slot==SIZE_MAX) slot=leaf->cluster_slot(entry.key,std::less<idx_key_t>{});
+        auto cluster=leaf->clusters.begin()+slot;
         if (cluster == leaf->clusters.end() || cluster->key != entry.key)
             cluster = leaf->clusters.insert(cluster, Page::Cluster{entry.key, {}});
         auto& rids = cluster->rids;
@@ -878,9 +1250,10 @@ struct Index::Impl {
         if (position != rids.end() && position->rid == entry.rid) {
             return Status::Duplicate;
         }
-        RidLock* lock = allocate_lock(tx.id);
+        RidLock* lock = isolation == Isolation::LatchOnly ? nullptr : allocate_lock(tx.id);
+        if (!rids.empty()) leaf->has_duplicates=true;
         rids.insert(position, Page::RidValue{entry.rid, entry.value, lock});
-        tx.locks.push_back({lock, true});
+        if (lock) tx.locks.push_back({lock, true});
         ++leaf->version;
         ++records;
         ++inserts;
@@ -896,6 +1269,8 @@ struct Index::Impl {
         explicit SplitX(Impl& i) : index(i) {}
         SplitX(const SplitX&) = delete;
         Status take(State& tx, Page* page, bool parent, bool direct = true) {
+            // Structural latches are already held in lock_path / split_insert.
+            if (index.isolation == Isolation::LatchOnly) return Status::Ok;
             if (!parent && !index.middle() && index.isolation == Isolation::Strict2PL)
                 return index.acquire_leaf(tx, page, true);
             if (parent && direct && index.middle())
@@ -1039,9 +1414,10 @@ struct Index::Impl {
                 split_for_load(tx, first);
                 continue;
             }
-            const auto locked = lock_tx(tx, leaf, true);
+            std::size_t slot=SIZE_MAX;
+            const auto locked = lock_tx(tx, leaf, true,0,0,&entry,&slot);
             if (locked != Status::Ok) return locked;
-            const auto rc = put(tx, leaf, entry);
+            const auto rc = put(tx, leaf, entry,slot);
             unlock_tx(tx, leaf, true);
             return rc;
         }
@@ -1051,7 +1427,10 @@ struct Index::Impl {
         for (;;) {
             Hold first = search(entry, true);
             Page* leaf = first.page;
-            const auto locked = lock_tx(tx, leaf, true);
+            // Packed insertion retains both X lanes and leaf IX, leaf X or parent
+            // X covering the leaf. Under X the idle directory is a permutation
+            // with no live slots, so shifting logical keys needs no lock move.
+            const auto locked = packed() ? Status::Ok : lock_tx(tx, leaf, true);
             if (locked != Status::Ok) {
                 first.release();
                 std::this_thread::yield();
@@ -1085,7 +1464,10 @@ struct Index::Impl {
                 position->lock->readers.store(0, std::memory_order_release);
             }
             cluster->rids.erase(position);
-            if (cluster->rids.empty()) leaf->clusters.erase(cluster);
+            if (cluster->rids.empty()) {
+                if (packed()) leaf->gaps->undo_insert(cluster-leaf->clusters.begin(),leaf->clusters.size());
+                leaf->clusters.erase(cluster);
+            }
             ++leaf->version;
             --records;
             ++undos;
@@ -1114,9 +1496,17 @@ txnid_t Index::Transaction::id() const { return state_->id; }
 bool Index::Transaction::active() const { return state_->active; }
 
 Index::Index(std::size_t order, Isolation isolation, WaitPolicy policy,
-             std::chrono::milliseconds wait_timeout, Granularity granularity)
-    : impl_(new Impl(order, isolation, policy, granularity, wait_timeout)) {}
+             std::chrono::milliseconds wait_timeout, Granularity granularity, unsigned workers)
+    : impl_(new Impl(order, isolation, policy, granularity, wait_timeout)) {
+    if (impl_->adaptive() && (!workers || workers>65535 || policy!=WaitPolicy::NoWait))
+        throw std::invalid_argument("Adaptive requires 1..65535 workers and no-wait");
+    impl_->workers=workers;
+}
 Index::~Index() = default;
+
+void Index::observe_failure(std::uint64_t ns) {
+    if (impl_->packed() && ThreeLevelCost::sample()) ThreeLevelCost::observe(impl_->failure_ns,ns);
+}
 
 std::unique_ptr<Index::Transaction> Index::begin(txnid_t age) {
     auto state = std::make_unique<Transaction::State>();
@@ -1190,7 +1580,7 @@ Status Index::abort(Transaction& transaction) {
 }
 
 Status Index::insert(Transaction& tx, Entry entry) {
-    ScopeNs insert_timer(impl_->insert_ns);
+    ScopeNs insert_timer(impl_->local_totals().insert_ns);
     return impl_->valid(tx) ? impl_->insert(*tx.state_, entry) : Status::Invalid;
 }
 
@@ -1226,6 +1616,13 @@ Status Index::next(Transaction& transaction, Cursor& cursor, Entry& result) {
             same_pair(impl_->leaf_at(page, cursor.slot, cursor.rid_slot), cursor.current)) {
             const auto& cluster = page->clusters[cursor.slot];
             auto deliver = [&](Page* target, std::size_t slot, std::size_t rid_slot) -> Status {
+                // The first key on a new leaf may already be outside the
+                // predicate. Its preceding gap can still intersect the scan.
+                const bool protect_boundary = target != page && impl_->isolation == Isolation::Strict2PL;
+                if (protect_boundary) {
+                    const auto rc = impl_->lock_tx(tx, target, false);
+                    if (rc != Status::Ok) return rc;
+                }
                 const auto entry = impl_->leaf_at(target, slot, rid_slot);
                 if (cursor.stop == Stop::Equal && entry.key != cursor.current.key) {
                     cursor.done = true;
@@ -1235,7 +1632,7 @@ Status Index::next(Transaction& transaction, Cursor& cursor, Entry& result) {
                     cursor.done = true;
                     return Status::NotFound;
                 }
-                const auto locked = impl_->lock_tx(tx, target, false);
+                const auto locked = protect_boundary ? Status::Ok : impl_->lock_tx(tx, target, false);
                 if (locked != Status::Ok) return locked;
                 RidLock* rid_lock = target->clusters[slot].rids[rid_slot].lock;
                 const auto row_locked = impl_->lock_row_if_double(tx, rid_lock);
@@ -1284,9 +1681,10 @@ Status Index::next(Transaction& transaction, Cursor& cursor, Entry& result) {
 }
 
 Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std::vector<Entry>& rows) {
-    ScopeNs scan_timer(impl_->scan_ns);
+    ScopeNs scan_timer(impl_->local_totals().scan_ns);
     Impl::RowStats stats{*impl_};
     rows.clear();
+    if (!impl_->valid(transaction)) return Status::Invalid;
     if (start >= end) return Status::Ok;
     auto& tx = *transaction.state_;
     for (unsigned attempt = 0; attempt < 128; ++attempt) {
@@ -1311,7 +1709,7 @@ Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std
                 hold.release();
                 return Status::Conflict;
             }
-            const auto locked = impl_->lock_tx(tx, page, false);
+            const auto locked = impl_->lock_tx(tx, page, false,end,key_slot);
             if (locked != Status::Ok) {
                 hold.release();
                 return locked;
@@ -1362,6 +1760,7 @@ Status Index::scan(Transaction& transaction, idx_key_t start, idx_key_t end, std
 
 void Index::load(const std::vector<Entry>& entries) {
     auto tx = begin();
+    tx->state_->loading=true;
     for (const auto& entry : entries)
         if (impl_->insert(*tx->state_, entry, true) != Status::Ok) throw std::invalid_argument("initial load failed");
     if (commit(*tx) != Status::Ok) throw std::invalid_argument("initial load commit failed");
@@ -1394,6 +1793,14 @@ bool Index::validate() const {
         for (std::uint64_t id=1; id<=n; ++id) {
             auto* page = impl_->pages.get(id);
             if (!page) return false;
+            if (page->gaps) {
+                if (!page->gaps->clear()) return false;
+                bool seen[PackedGaps::capacity]{};
+                for (auto slot : page->gaps->slots) {
+                    if (slot>=PackedGaps::capacity || seen[slot]) return false;
+                    seen[slot]=true;
+                }
+            }
             if (page->intent_lock.load(std::memory_order_acquire) != 0) {
                 std::fprintf(stderr, "validate: page %llu intent_lock=%llu\n",
                              (unsigned long long)page->id,
@@ -1426,6 +1833,9 @@ bool Index::validate() const {
             return fail(page, "overflow");
         if (page->leaf) {
             if (!page->keys.empty()) return fail(page, "leaf keys");
+            if (!page->has_duplicates)
+                for (const auto& cluster:page->clusters)
+                    if (cluster.rids.size()!=1) return fail(page,"incorrect unique count");
             if (page != impl_->root && page->clusters.empty()) return fail(page, "empty leaf");
             if (have_leaf && depth != leaf_depth) return fail(page, "leaf depth");
             have_leaf = true;
@@ -1488,14 +1898,32 @@ std::size_t Index::height() const {
 
 Metrics Index::metrics() const {
     Metrics m;
+    if (impl_->packed()) {
+        m.failure_ns=impl_->failure_ns.load(std::memory_order_relaxed);
+        m.word_ns=impl_->word_ns.load(std::memory_order_relaxed);
+    }
     m.directory_wait_ns = 0; // no directory mutex
-    m.scan_ns = impl_->scan_ns.load(std::memory_order_relaxed);
-    m.insert_ns = impl_->insert_ns.load(std::memory_order_relaxed);
-    m.lock_ns = impl_->lock_ns.load(std::memory_order_relaxed);
-    m.release_ns = impl_->release_ns.load(std::memory_order_relaxed);
+    if (impl_->packed()) for (unsigned i=0;i<128;++i) {
+        const auto& c=impl_->gap_stats[i];
+        m.gap_reads+=c.reads.load(std::memory_order_relaxed);
+        m.gap_writes+=c.writes.load(std::memory_order_relaxed);
+        m.gap_write_words+=c.write_words.load(std::memory_order_relaxed);
+        m.gap_words+=c.words.load(std::memory_order_relaxed);
+        m.leaf_is+=c.is.load(std::memory_order_relaxed);
+        m.leaf_ix+=c.ix.load(std::memory_order_relaxed);
+    }
+    for (const auto& c:impl_->totals) {
+        m.adaptive_is+=c.is.load(std::memory_order_relaxed);
+        m.adaptive_ix+=c.ix.load(std::memory_order_relaxed);
+        m.parent_s_acquires+=c.parent_s.load(std::memory_order_relaxed);
+        m.parent_x_acquires+=c.parent_x.load(std::memory_order_relaxed);
+        m.scan_ns+=c.scan_ns.load(std::memory_order_relaxed);
+        m.insert_ns+=c.insert_ns.load(std::memory_order_relaxed);
+        m.lock_ns+=c.lock_ns.load(std::memory_order_relaxed);
+        m.release_ns+=c.release_ns.load(std::memory_order_relaxed);
+    }
+    m.adaptive_fallbacks=impl_->adaptive_fallbacks.load();
     m.tree_latch_wait_ns = impl_->tree_latch_wait_ns.load(std::memory_order_relaxed);
-    m.parent_s_acquires = impl_->parent_s.load(std::memory_order_relaxed);
-    m.parent_x_acquires = impl_->parent_x.load(std::memory_order_relaxed);
     m.leaf_s_acquires = impl_->s_acquires.load(std::memory_order_relaxed);
     m.leaf_x_acquires = impl_->x_acquires.load(std::memory_order_relaxed);
     m.leaf_conflicts = impl_->leaf_conflicts.load(std::memory_order_relaxed);

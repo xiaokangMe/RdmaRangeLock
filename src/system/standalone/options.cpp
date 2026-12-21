@@ -284,8 +284,16 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
     if(index_name=="rolex" || index_name=="rolex-rdma")measured=true;
     if (index_name == "btree_latch_coupling") index_name = "v2";
     if (index_name == "btree_single") index_name = "v1";
+    if (cc=="deneva-lock-free" && (index_name!="v2" || !official_ycsb_e(config.kind) ||
+        !config.duration_seconds || policy.coroutines!=1 || policy.use_coroutines ||
+        policy.coordinator_port || !policy.coordinator_host.empty() || policy.txn_state_port ||
+        policy.wait_policy!=WaitPolicy::NoWait || lock_only))
+        throw std::invalid_argument("deneva-lock-free requires standalone timed v2 YCSB-E, threads and no-wait");
+    if (cc=="deneva-lock-free") measured=true;
     if (cc=="deneva-middle") cc="deneva-middle-range-lock";
-    if (cc=="deneva-middle-range-lock") {
+    if ((cc=="deneva-adaptive-range-lock" || cc=="deneva-adaptive-gap") && (policy.wait_policy!=WaitPolicy::NoWait || !config.duration_seconds))
+        throw std::invalid_argument("Adaptive requires timed no-wait YCSB-E");
+    if (cc=="deneva-middle-range-lock" || (cc=="deneva-adaptive-range-lock" || cc=="deneva-adaptive-gap")) {
         if (index_name!="v2" || !official_ycsb_e(config.kind) || policy.coroutines!=1 ||
             policy.coordinator_port || policy.txn_state_port || lock_only)
             throw std::invalid_argument("Deneva Middle requires standalone v2 YCSB-E, one context");
@@ -340,7 +348,7 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
         throw std::invalid_argument("hot-schedule requires finite local record-2pl with at least two OS threads");
     if(policy.record_lock_table!="auto" && cc!="record-2pl")
         throw std::invalid_argument("record-lock-table is for local record-2pl only");
-    const std::set<std::string> protocols{"none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl", "aries-kvl", "leaf-range-kvl", "deneva-single-range-lock", "deneva-middle-range-lock", "deneva-double-range-lock", "deneva-single-leaf-range-kvl", "deneva-double-leaf-range-kvl"};
+    const std::set<std::string> protocols{"deneva-lock-free","deneva-adaptive-range-lock","deneva-adaptive-gap","none", "record-2pl", "gap-lock", "next-key", "prior-key", "lomet-krl", "graefe-modes", "hierarchical", "predicate", "exact-range", "citron", "rdma-citron", "rdma-next-key", "rdma-prior-key", "rdma-hierarchical", "rdma-predicate", "rdma-exact-range", "rdma-record-2pl", "rdma-gap-lock", "precision-lock", "griffin", "griffin-pl", "rdma-precision-lock", "rdma-griffin-pl", "aries-kvl", "leaf-range-kvl", "deneva-single-range-lock", "deneva-middle-range-lock", "deneva-double-range-lock", "deneva-single-leaf-range-kvl", "deneva-double-leaf-range-kvl"};
     if (index_name=="rolex-upstream" || index_name=="rolex-one-sided") {
         if (cc!="none" || !official_ycsb_e(config.kind) || policy.coroutines!=1 ||
             !policy.coordinator_host.empty() || policy.txn_state_port || policy.wait_policy!=WaitPolicy::NoWait)

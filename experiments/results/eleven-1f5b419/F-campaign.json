@@ -1,0 +1,98 @@
+{
+  "source_commit": "1f5b4193ee002929570ca64cd1ccb1a05ba8e9cc",
+  "config": {
+    "index": "v2",
+    "index_by_protocol": {
+      "griffin": "griffin",
+      "griffin-ppl": "griffin"
+    },
+    "scan_space_divisor": 64,
+    "insert_placements": [
+      "hot-unique"
+    ],
+    "spin_keys": true,
+    "max_attempts": 1,
+    "keys": 100000,
+    "transactions": 10000,
+    "operations": 10,
+    "threads": [
+      1,
+      2,
+      4,
+      6,
+      8,
+      16,
+      32,
+      64
+    ],
+    "execution_mode": "threads",
+    "coroutines": 1,
+    "seed": 8,
+    "order": 128,
+    "leaf_keys": [],
+    "duration_seconds": 10,
+    "warmup_seconds": 10,
+    "zipf_values": [
+      0,
+      0.1,
+      0.3,
+      0.5,
+      0.7,
+      0.9,
+      1.1,
+      1.3,
+      1.5
+    ],
+    "hotspot_data_fractions": [
+      0.2
+    ],
+    "hotspot_opn_fractions": [
+      0.8
+    ],
+    "workloads": [
+      "ycsb-e"
+    ],
+    "protocols": [
+      "aries-kvl",
+      "lomet-krl",
+      "graefe-modes",
+      "precision-lock",
+      "deneva-single-range-lock",
+      "deneva-double-range-lock",
+      "deneva-middle-range-lock",
+      "griffin",
+      "griffin-ppl",
+      "citron-no-wait",
+      "citron-native"
+    ],
+    "wait_policies": [
+      "no-wait"
+    ],
+    "scan_proportions": [
+      0.95
+    ],
+    "key_lock_table": "generic",
+    "named_fast_locks": true,
+    "stream_key_slots": true,
+    "precision_lock_table": "stream-slots",
+    "ranges": [
+      100
+    ],
+    "buckets": [
+      64
+    ],
+    "request_distribution": "zipfian",
+    "case_count": 792,
+    "citron": {
+      "citron_tree_height": 11,
+      "citron_k": 2,
+      "citron_m": 4,
+      "citron_wait_us": 15,
+      "citron_starvation_us": 2000
+    }
+  },
+  "config_sha256": "e0862561b87ca23426f945df658ac7bca06e356da4ad6d134c7b81b2710a2bbc",
+  "status": "COMPLETE",
+  "completed_cases": 792,
+  "incomplete_cases": 0
+}

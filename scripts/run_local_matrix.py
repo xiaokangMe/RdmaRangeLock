@@ -94,6 +94,34 @@ def window_abort_rate(aborted: int, committed: int) -> str:
     return str(aborted / finished) if finished else ""
 
 
+def verbs_metrics(stderr, threads, warmup, row):
+    """Require per-lane completion on both ends. Keep late commits out of TPS."""
+    phases = 2 if warmup else 1
+    records = {}
+    for line in stderr.splitlines():
+        if not line.startswith("verbs_rpc "):
+            continue
+        worker, phase, count, commits, service, rtt, generation, feedback = map(int, line.split()[1:])
+        key = (worker, phase)
+        if key in records or not (0 <= worker < threads and 1 <= phase <= phases and
+                                  0 <= commits <= count and count > 0 and rtt > 0):
+            raise ValueError("invalid RDMA phase receipt")
+        records[key] = count, commits, service, rtt, generation, feedback
+    if len(records) != phases * threads:
+        raise ValueError("missing RDMA receipts")
+    totals = [sum(col) for col in zip(*(records[i, phases] for i in range(threads)))]
+    count, commits, service, rtt, generation, feedback = totals
+    if commits != int(row["committed"]) + int(row["late_commits"]):
+        raise ValueError("RDMA client/server commit mismatch")
+    if any(int(row.get(k) or 0) for k in ("index_errors", "lock_errors", "lock_release_failures",
+                                         "citron_errors", "citron_unlock_failures")):
+        raise ValueError("server execution error")
+    return dict(rpc_transport="rocev2-rc-send-recv", rpc_requests=count,
+                rpc_commit_replies_including_late=commits, rpc_channels=threads,
+                rpc_rtt_mean_ns=rtt/count, rpc_service_mean_ns=service/count,
+                rpc_generation_mean_ns=generation/count, rpc_feedback_mean_ns=feedback/count)
+
+
 def csv_row(output: str) -> dict[str, str]:
     stripped = output.strip()
     if stripped.startswith("{"):
@@ -237,6 +265,7 @@ def main() -> int:
     runner_env = dict(os.environ, RRL_YCSBE_SCAN_1_64="1" if fraction_scan else "0")
     if "spin_keys" in defaults:
         runner_env["RRL_LOCAL_YCSBE_SPIN_KEYS"] = "1" if defaults["spin_keys"] else "0"
+    runner_env.pop("RRL_VERBS_CLIENT", None)
     spin_keys = runner_env.get("RRL_LOCAL_YCSBE_SPIN_KEYS") == "1"
     index_by_protocol = defaults.get("index_by_protocol", {})
     def resolve_path(value):
@@ -295,6 +324,7 @@ def main() -> int:
                         choices=("hashed-sequence", "hot-unique", "hot-duplicate"),
                         default=defaults.get("insert_placements", ["hashed-sequence"]),
                         help="where a YCSB-E insert puts its key; hashed-sequence is the official profile")
+    parser.add_argument("--verbs-client", help="use an RDMA client peer instead of the local generator")
     parser.add_argument("--dry-run", action="store_true", help="print case count and commands without starting the runner")
     parser.add_argument("--resume", type=Path, default=None,
                         help="resume an existing CSV; every recorded matrix_case is skipped")
@@ -330,6 +360,10 @@ def main() -> int:
     plan = [(threads, case) for threads in args.threads for case in cases(args)]
     print(f"cases={len(plan)} threads={args.threads} execution_mode=threads coroutines=1")
     print(f"zipf_values={args.zipf_values} hotspot_data={args.hotspot_data_fractions} hotspot_ops={args.hotspot_opn_fractions}")
+    peer = args.verbs_client
+    if peer:
+        runner_env["RRL_VERBS_CLIENT"] = peer
+        print(f"RoCEv2 RC SEND/RECV client={peer}", flush=True)
     if args.dry_run:
         return 0
     if not binary.is_file():
@@ -370,6 +404,8 @@ def main() -> int:
         "request_distribution": args.request_distribution,
         "case_count": len(plan),
     }
+    if peer:
+        resolved.update(transport="rocev2-rc-send-recv", client=peer, outstanding_per_worker=1)
     if any(p.startswith("citron") for p in args.protocols):
         resolved["citron"] = {name: defaults.get(name, fallback) for name, fallback in (
             ("citron_tree_height", 11), ("citron_k", 2), ("citron_m", 4), ("citron_wait_us", 15), ("citron_starvation_us", 2000))}
@@ -459,8 +495,11 @@ def main() -> int:
         label = (f"{number:04d}-{case['workload']}-{case['cc']}-{case['profile']}{leaf_label}"
                  f"-t{threads}-b{case['bucket']}-{case['wait_policy']}{placement_label}{scan_label}")
         try:
-            completed = subprocess.run(command, cwd=root, env=runner_env, text=True, capture_output=True, check=True)
+            completed = subprocess.run(command, cwd=root, env=runner_env, text=True, capture_output=True, check=True, timeout=240 if peer else None)
             row = csv_row(completed.stdout)
+            if peer:
+                (log_dir / f"{label}.stderr").write_text(completed.stderr)
+                row.update(verbs_metrics(completed.stderr, threads, args.warmup, row))
             if defaults.get("spin_keys") and row.get("stream_keys_wait") != "spin-both":
                 raise ValueError("requested spin-both but runner did not report it")
             if case["cc"] == "precision-lock" and args.precision_lock_table == "stream-slots" and row.get("precision_lock_table") != "stream-slots":

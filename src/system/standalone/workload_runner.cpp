@@ -1,3 +1,4 @@
+#include "system/client_server/verbs_rpc.h"
 #include "system/standalone/workload_runner.h"
 #include "txn/workload.h"
 #include <cstdlib>
@@ -84,6 +85,13 @@ static int run(int argc, char** argv) {
     if(measured && official_ycsb_e(config.kind))
         official_stream=std::make_unique<OfficialYcsbEStream>(config,config.threads*policy.coroutines,
             native_count_scan,spin_keys);
+    std::unique_ptr<rrl::RemoteRequests> rpc_session;
+    if(const char* peer=std::getenv("RRL_VERBS_CLIENT")) {
+        if(!official_stream || !spin_keys || policy.coroutines!=1)
+            throw std::invalid_argument("RPC requires local threaded streaming execution");
+        rpc_session=rrl::rpc::serve(config,policy.warmup_seconds!=0,
+                                    fraction && std::string(fraction)=="1",peer);
+    }
     policy.official_ycsb_e_stream=official_stream.get();
     const bool deneva_single =
         cc == "deneva-single-range-lock" ||

@@ -1,0 +1,14 @@
+﻿protocol,variant,scan_vs_writer_per_10k,writer_vs_scan_per_10k,writer_vs_writer_per_10k,validation_aborts_per_10k
+aries-kvl,base,125.6,6124.18,0.0,17.57
+aries-kvl,no_batch,41.79,7161.61,0.0,0.58
+aries-kvl,no_filter,314.08,6299.25,0.0,4.98
+aries-kvl,both_off,34.86,7192.38,0.0,0.35
+aries-kvl,long_ix,306.4,6085.55,0.0,13.07
+lomet-krl,base,477.12,6231.11,0.0,17.55
+lomet-krl,no_batch,72.69,7202.53,0.0,1.27
+lomet-krl,no_filter,3062.9,7485.62,0.0,8.62
+lomet-krl,both_off,119.84,7210.89,0.0,1.42
+graefe-modes,base,474.4,5842.2,198.69,19.67
+graefe-modes,no_batch,101.7,7195.1,14.74,0.47
+graefe-modes,no_filter,3909.17,5899.01,1192.64,19.57
+graefe-modes,both_off,137.6,7184.91,27.43,0.43

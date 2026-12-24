@@ -1,0 +1,81 @@
+[  7%] Built target rrl_workload
+[ 11%] Built target rrl_runtime
+[ 14%] Built target rrl_leaf_range_kvl
+[ 18%] Built target rrl_index_blink
+[ 22%] Built target rrl_index_latch
+[ 25%] Built target rrl_index
+[ 29%] Built target rrl_aries_kvl
+[ 33%] Built target rrl_verbs_rpc
+[ 37%] Built target rrl_rdma
+[ 40%] Built target rrl_storage
+[ 44%] Built target rrl_index_griffin
+[ 48%] Built target rrl_index_rdma
+[ 51%] Built target rrl_index_rolex_rdma
+[ 62%] Built target rrl_lock
+[ 74%] Built target rrl_citron
+[ 81%] Built target rrl_txn
+[ 92%] Built target rrl_system_standalone
+Consolidate compiler generated dependencies of target rrl_workload_runner
+[100%] Built target rrl_workload_runner
+[  5%] Built target rrl_index_blink
+[ 10%] Built target rrl_leaf_range_kvl
+[ 20%] Built target rrl_runtime
+[ 25%] Built target rrl_workload
+[ 30%] Built target rrl_index_latch
+[ 35%] Built target rrl_index
+[ 40%] Built target rrl_rdma
+[ 45%] Built target rrl_storage
+[ 50%] Built target rrl_index_griffin
+[ 55%] Built target rrl_index_rdma
+[ 70%] Built target rrl_lock
+[ 85%] Built target rrl_citron
+[ 95%] Built target rrl_txn
+Consolidate compiler generated dependencies of target rrl_local_phantom_test
+[100%] Built target rrl_local_phantom_test
+[  5%] Built target rrl_runtime
+[ 21%] Built target rrl_workload
+[ 21%] Built target rrl_index
+[ 26%] Built target rrl_index_latch
+[ 31%] Built target rrl_index_blink
+[ 36%] Built target rrl_rdma
+[ 42%] Built target rrl_index_griffin
+[ 47%] Built target rrl_storage
+[ 52%] Built target rrl_index_rdma
+[ 68%] Built target rrl_citron
+[ 84%] Built target rrl_lock
+[ 94%] Built target rrl_txn
+[100%] Built target rrl_workload_trace_test
+[ 33%] Built target rrl_index_latch
+[ 66%] Built target rrl_index_griffin
+[100%] Built target rrl_griffin_index_test
+[ 16%] Built target rrl_runtime
+[ 33%] Built target rrl_rdma
+[ 83%] Built target rrl_citron
+[100%] Built target rrl_citron_integration_test
+[ 50%] Built target rrl_leaf_range_kvl
+[100%] Built target rrl_leaf_range_kvl_test
+[ 50%] Built target rrl_leaf_range_kvl
+[100%] Built target rrl_deneva_phantom_test
+[ 50%] Built target rrl_workload
+[ 75%] Built target rrl_verbs_rpc
+[100%] Built target rrl_verbs_client
+Internal ctest changing into directory: /tmp/rrl-audit-FAGwnR0B/build7
+Test project /tmp/rrl-audit-FAGwnR0B/build7
+    Start 11: rrl_workload_trace_test
+1/7 Test #11: rrl_workload_trace_test ..........   Passed    0.36 sec
+    Start 67: rrl_griffin_index_test
+2/7 Test #67: rrl_griffin_index_test ...........   Passed    0.27 sec
+    Start 72: rrl_citron_integration_test
+3/7 Test #72: rrl_citron_integration_test ......   Passed    2.01 sec
+    Start 79: rrl_leaf_range_kvl_test
+4/7 Test #79: rrl_leaf_range_kvl_test ..........   Passed    0.94 sec
+    Start 80: rrl_deneva_phantom_test
+5/7 Test #80: rrl_deneva_phantom_test ..........   Passed    1.45 sec
+    Start 82: rrl_local_phantom_test
+6/7 Test #82: rrl_local_phantom_test ...........   Passed    6.07 sec
+    Start 83: rrl_eleven_window_test
+7/7 Test #83: rrl_eleven_window_test ...........   Passed   21.84 sec
+
+100% tests passed, 0 tests failed out of 7
+
+Total Test time (real) =  32.95 sec

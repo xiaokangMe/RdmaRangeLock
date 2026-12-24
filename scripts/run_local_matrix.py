@@ -122,6 +122,29 @@ def verbs_metrics(stderr, threads, warmup, row):
                 rpc_generation_mean_ns=generation/count, rpc_feedback_mean_ns=feedback/count)
 
 
+WINDOW_FIELDS = ("final_rollbacks", "scan_rollbacks", "insert_rollbacks", "scan_attempts",
+                 "insert_attempts", "committed_scans", "committed_inserts", "committed_scan_rows",
+                 "committed_scan_ns", "committed_insert_ns", "aborted_attempt_ns", "hot_inserts",
+                 "hot_fallbacks", "hot_offset_sum")
+
+
+def window_row(row):
+    if row.get("window_schema") != "window-v2":
+        row["logical_rollback_rate"] = "NA"
+        return row
+    c, a, r = (int(row[k]) for k in ("committed", "aborted", "final_rollbacks"))
+    v = {k: int(row[k]) for k in WINDOW_FIELDS}
+    if (min(v.values()) < 0 or r > a or v["committed_scans"] + v["committed_inserts"] != c or
+            v["scan_rollbacks"] + v["insert_rollbacks"] != r or
+            v["scan_attempts"] + v["insert_attempts"] != c + a or
+            v["hot_fallbacks"] > v["hot_inserts"] or v["hot_inserts"] > v["committed_inserts"]):
+        raise ValueError("inconsistent window-v2 counters")
+    row["logical_rollback_rate"] = str(r / (c + r)) if c+r else "NA"
+    row["committed_rows_per_scan"] = (str(v["committed_scan_rows"]/v["committed_scans"])
+                                       if v["committed_scans"] else "NA")
+    return row
+
+
 def csv_row(output: str) -> dict[str, str]:
     stripped = output.strip()
     if stripped.startswith("{"):
@@ -145,9 +168,19 @@ def csv_row(output: str) -> dict[str, str]:
         scans = int(measurement.get("committed_scans", 0))
         inserts = int(measurement.get("committed_inserts", 0))
         rows = int(measurement.get("committed_scan_rows", 0))
-        return {
+        window = {}
+        if "final_rollbacks" in measurement and result.get("transaction_source") == "generated-stream":
+            window = {k: str(measurement[k]) for k in WINDOW_FIELDS}
+            window["window_schema"] = "window-v2"
+        return window_row({
+            **window,
             "workload": "ycsb-e",
-            "index": "v2",
+            "index": "deneva" if window and protocol.startswith("deneva-") else "v2",
+            "index_impl": "leaf-range-kvl" if protocol.startswith("deneva-") else "v2",
+            "ycsb_insert_behavior": result.get("insert_placement","NA"),
+            "time_scope": "inclusive-scan-and-insert",
+            "lock_count_scope": "granted-components",
+            "checksum": str(measurement.get("checksum","")),
             "cc": protocol,
             "isolation": str(result.get("isolation", "")),
             "stream_keys_wait": result.get("stream_keys_wait", "unknown"),
@@ -193,7 +226,7 @@ def csv_row(output: str) -> dict[str, str]:
             "directory_wait_ns": str(result.get("metrics", {}).get("directory_wait_ns", "")),
             "lock_call_total_ns": str(result.get("metrics", {}).get("lock_ns", "")),
             "release_total_ns": str(result.get("metrics", {}).get("release_ns", "")),
-        }
+        })
     lines = [line for line in output.splitlines() if line.strip()]
     if len(lines) < 2:
         raise RuntimeError("runner did not return a CSV header and row")
@@ -203,7 +236,9 @@ def csv_row(output: str) -> dict[str, str]:
         raise RuntimeError("runner returned malformed CSV")
     row = rows[0]
     row["attempt_abort_rate"] = window_abort_rate(int(row["aborted"]), int(row["committed"]))
-    return row
+    row["time_scope"] = "executor-instrumented"
+    row["lock_count_scope"] = "publications" if row.get("index") == "griffin" else "requested-components"
+    return window_row(row)
 
 
 def cases(args: argparse.Namespace):
@@ -321,9 +356,13 @@ def main() -> int:
                         default=defaults.get("scan_proportions", [0.95]), metavar="FRAC",
                         help="scan/insert split; the insert proportion is 1 - value")
     parser.add_argument("--insert-placements", nargs="+",
-                        choices=("hashed-sequence", "hot-unique", "hot-duplicate"),
+                        choices=("hashed-sequence", "hot-unique", "hot-unique-legacy", "hot-duplicate"),
                         default=defaults.get("insert_placements", ["hashed-sequence"]),
                         help="where a YCSB-E insert puts its key; hashed-sequence is the official profile")
+    switches = ("stream_batch","stream_filter","kvl_instant","ppl_legacy_batch")
+    for switch in switches:
+        parser.add_argument("--"+switch.replace("_","-"), type=int, choices=(0,1),
+                            default=int(defaults.get(switch,switch!="ppl_legacy_batch")))
     parser.add_argument("--verbs-client", help="use an RDMA client peer instead of the local generator")
     parser.add_argument("--dry-run", action="store_true", help="print case count and commands without starting the runner")
     parser.add_argument("--resume", type=Path, default=None,
@@ -375,6 +414,8 @@ def main() -> int:
         "index_by_protocol": index_by_protocol,
         "scan_space_divisor": 64 if fraction_scan else None,
         "insert_placements": args.insert_placements,
+        "runner_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        **{s: getattr(args,s) for s in switches},
         "spin_keys": spin_keys,
         "max_attempts": args.max_attempts,
         "keys": args.keys,
@@ -417,11 +458,19 @@ def main() -> int:
         "config_sha256": hashlib.sha256(json.dumps(resolved, sort_keys=True).encode()).hexdigest(),
         "status": "RUNNING",
     }
-    campaign_path.write_text(json.dumps(campaign, indent=2) + "\n")
+    if args.resume and output.exists() and campaign_path.exists():
+        previous = json.loads(campaign_path.read_text())
+        if previous.get("config_sha256") != campaign["config_sha256"]:
+            raise SystemExit("resume configuration changed; use a separate output for each ablation")
     rows: list[dict[str, str]] = []
     if args.resume and output.exists():
         with output.open(newline="") as handle:
             rows = list(csv.DictReader(handle))
+    if rows and any(row.get("matrix_status")=="complete" and
+                    row.get("matrix_insert_placement")=="hot-unique" and
+                    row.get("ycsb_insert_behavior")!="hot-unique" for row in rows):
+        raise SystemExit("legacy hot-unique results cannot be mixed with aligned results")
+    campaign_path.write_text(json.dumps(campaign, indent=2) + "\n")
     recorded_cases = {
         int(row["matrix_case"]) for row in rows
         if row.get("matrix_case", "").isdigit()
@@ -480,10 +529,21 @@ def main() -> int:
             command += ["--key-lock-table", args.key_lock_table]
         if named_fast_locks and case["cc"] in ("aries-kvl", "lomet-krl", "graefe-modes"):
             command += ["--named-fast-locks", "1"]
+            if defaults.get("stream_key_slots", True):
+                # Archived runners used by in-flight campaigns do not
+                # parse these flags. Pass only explicit non-default variants.
+                if not args.stream_batch:
+                    command += ["--stream-batch", "0"]
+                if not args.stream_filter:
+                    command += ["--stream-filter", "0"]
+                if case["cc"] == "aries-kvl" and not args.kvl_instant:
+                    command += ["--kvl-instant", "0"]
             if not defaults.get("stream_key_slots", True):
                 command += ["--stream-key-slots", "0"]
         if case["cc"] == "precision-lock":
             command += ["--precision-lock-table", args.precision_lock_table]
+        if case["cc"] == "griffin-ppl" and args.ppl_legacy_batch:
+            command += ["--ppl-legacy-batch","1"]
         if case["insert_placement"] != "hashed-sequence":
             command += ["--insert-distribution", case["insert_placement"]]
         if abs(case["scan_proportion"] - 0.95) > 1e-9:
@@ -497,6 +557,14 @@ def main() -> int:
         try:
             completed = subprocess.run(command, cwd=root, env=runner_env, text=True, capture_output=True, check=True, timeout=240 if peer else None)
             row = csv_row(completed.stdout)
+            if row.get("window_schema")!="window-v2":
+                row["window_schema"] = "unverified-legacy"
+            if row.get("window_schema")=="window-v2":
+                if row["ycsb_insert_behavior"] != case["insert_placement"]:
+                    raise ValueError("runner used unexpected insert placement")
+                for switch in switches:
+                    if row.get(switch,"NA")!="NA" and row[switch]!=str(getattr(args,switch)):
+                        raise ValueError(f"unexpected runner variant {switch}")
             if peer:
                 (log_dir / f"{label}.stderr").write_text(completed.stderr)
                 row.update(verbs_metrics(completed.stderr, threads, args.warmup, row))

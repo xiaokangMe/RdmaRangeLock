@@ -11,7 +11,11 @@ namespace rrl {
 // slot. Other clients inspect its plan under that slot's mutex alone.
 class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
     enum State : unsigned { Idle, Scan, Insert };
+public:
+    struct Rejections { uint64_t scan_writer{},writer_scan{},writer_writer{}; };
+private:
     struct alignas(64) Slot {
+        Rejections rejected{}; // owner-only, read at phase barriers
         std::atomic<unsigned> state{Idle};
         // One atomic snapshot of the high 32 bits of the interval or
         // extreme KVL names. An inverted span means RID only.
@@ -31,6 +35,7 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
     };
     const std::size_t count_;
     const LockKind kind_;
+    const bool filter_;
     std::unique_ptr<Slot[]> slots_;
 
     RC publish(txnid_t id, LockMode mode, const KeyRangeEnt* ranges,
@@ -99,14 +104,14 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
                 if (rid && seen == Scan) continue;
                 if (!scan && !rid && seen == Insert) continue;
             }
-            if (!precision && !rid) {
+            if (filter_ && !precision && !rid) {
                 const auto other = peer.names.load();
                 if (other == Slot::no_names ||
                     (other >> 32) > (names & UINT32_MAX) ||
                     (names >> 32) > (other & UINT32_MAX)) continue;
             }
             std::lock_guard<std::mutex> lock(peer.guard);
-            if (peer.held.empty() || mine.high < peer.low || peer.high < mine.low)
+            if (peer.held.empty() || (filter_ && (mine.high < peer.low || peer.high < mine.low)))
                 continue;
             // The envelope only rejects disjoint pairs. Always use the
             // original component matrix for touching/overlapping resources.
@@ -121,6 +126,11 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
                                         lock_modes_conflict(req.mode,r.mode);
                                 }
                                 return req.conflicts(r); })) {
+                    if(!blocked){
+                        if(scan)++mine.rejected.scan_writer;
+                        else if(peer.state.load()==Scan)++mine.rejected.writer_scan;
+                        else ++mine.rejected.writer_writer;
+                    }
                     blocked = true;
                     if (conflicts) conflicts->push_back(peer.owner);
                     break;
@@ -140,12 +150,22 @@ class StreamKeyLocks final : public IRangeLockManager, public IRangeLockBatch {
     }
 
 public:
-    StreamKeyLocks(std::size_t contexts, LockKind kind, std::size_t reserve)
-        : count_(contexts), kind_(kind), slots_(new Slot[contexts]) {
+    StreamKeyLocks(std::size_t contexts, LockKind kind, std::size_t reserve, bool filter=true)
+        : count_(contexts), kind_(kind), filter_(filter), slots_(new Slot[contexts]) {
         if (!contexts || (kind != LockKind::PrecisionPredicate && kind != LockKind::NextKey && kind != LockKind::LometKeyRange && kind != LockKind::GraefeKeyRange))
             throw std::invalid_argument("invalid stream key lock geometry");
         for (std::size_t i = 0; i < count_; ++i)
             slots_[i].held.reserve(reserve);
+    }
+    Rejections rejections() const {
+        Rejections total;
+        for(std::size_t i=0;i<count_;++i){
+            const auto& x=slots_[i].rejected;
+            total.scan_writer+=x.scan_writer;
+            total.writer_scan+=x.writer_scan;
+            total.writer_writer+=x.writer_writer;
+        }
+        return total;
     }
     RC lock(txnid_t id, LockMode mode, const KeyRangeEnt& r, LockKind kind,
             std::vector<txnid_t>* conflicts) override {
@@ -162,7 +182,25 @@ public:
         return publish(id,LockMode::GraefeS,ranges.data(),ranges.size(),
                        LockKind::GraefeKeyRange,nullptr,true);
     }
-    // The only early release in this workload is KRL's instant intention.
+    // Single-operation No-Wait KVL only. The caller holds the insertion
+    // leaf exclusively through validation and publication. A reader which
+    // acquires S after this check MUST re-read under the leaf latch. A
+    // pessimistic split retry repeats the probe with its new latch set.
+    RC instant_successor(txnid_t id,const KeyRangeEnt& name) {
+        auto& s=slots_[id%count_];
+        if(kind_!=LockKind::NextKey || !name.has_name || s.owner!=id ||
+           s.held.size()!=2 || s.held[0].kind!=LockKind::Record ||
+           s.held[1].kind!=LockKind::NextKey || s.held[1].mode!=LockMode::IX)
+            return ERROR;
+        const auto low=s.low,high=s.high,old=s.names.load();
+        const auto rc=publish(id,LockMode::IX,&name,1,kind_,nullptr);
+        if(rc!=RCOK)return rc;
+        std::lock_guard<std::mutex> lock(s.guard);
+        s.held.pop_back();
+        s.low=low;s.high=high;s.names.store(old);
+        return RCOK;
+    }
+    // The generic early release is KRL's instant intention.
     RC unlock(txnid_t id, const KeyRangeEnt& r, LockKind kind) override {
         auto& s = slots_[id % count_];
         std::lock_guard<std::mutex> lock(s.guard);

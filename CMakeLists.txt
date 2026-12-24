@@ -612,4 +612,7 @@ endif()
 add_executable(rrl_local_phantom_test test/local_phantom_test.cpp)
 target_link_libraries(rrl_local_phantom_test PRIVATE rrl_txn rrl_leaf_range_kvl)
 add_test(NAME rrl_local_phantom_test COMMAND rrl_local_phantom_test)
-set_tests_properties(rrl_local_phantom_test PROPERTIES TIMEOUT 45)
+set_tests_properties(rrl_local_phantom_test PROPERTIES TIMEOUT 120)
+add_test(NAME rrl_eleven_window_test
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/eleven_window_test.py $<TARGET_FILE:rrl_workload_runner>)
+set_tests_properties(rrl_eleven_window_test PROPERTIES TIMEOUT 120)

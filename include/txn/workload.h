@@ -8,12 +8,16 @@
 #include "concurrency_control/lock_manager/lock_manager.h"
 #include "storage/index_seed.h"
 #include "txn/policy_workload.h"
+#include "txn/window_metrics.h"
 #include "workload/workload.h"
 
 namespace rrl {
 
 struct RunStats {
     uint64_t transactions{0}, committed{0}, aborted{0}, operations{0};
+    // Terminal counts are window-only, never accumulated across retries.
+    WindowMetrics window{};
+    uint64_t validation_aborts{},lock_grants{};
     uint64_t late_commits{0}, late_aborts{0};
     uint64_t reads{0}, updates{0}, inserts{0}, deletes{0};
     uint64_t range_reads{0}, rows_found{0}, rows_scanned{0}, rows_rechecked{0};

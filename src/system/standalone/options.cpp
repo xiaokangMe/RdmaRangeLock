@@ -85,9 +85,18 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
             else policy.hierarchy_deescalate_after=n;
             measured=true;
         }
+        else if(option=="--stream-batch" || option=="--stream-filter" ||
+                option=="--kvl-instant" || option=="--ppl-legacy-batch") {
+            if(value!="0" && value!="1") throw std::invalid_argument("ablation flag must be 0 or 1");
+            if(option=="--stream-batch")policy.stream_batch=value=="1";
+            if(option=="--stream-filter")policy.stream_filter=value=="1";
+            if(option=="--kvl-instant")policy.kvl_instant=value=="1";
+            if(option=="--ppl-legacy-batch")policy.ppl_legacy_batch=value=="1";
+            measured=true;
+        }
         else if(option=="--insert-distribution") {
             if(!parse_insert_placement(value,config.insert_placement))
-                throw std::invalid_argument("insert-distribution must be hashed-sequence, hot-unique or hot-duplicate");
+                throw std::invalid_argument("insert-distribution must be hashed-sequence, hot-unique, hot-unique-legacy or hot-duplicate");
         }
         else if(option=="--ycsb-insert-behavior") {
             if(value!="deneva" && value!="legacy-upsert")throw std::invalid_argument("ycsb-insert-behavior must be deneva or legacy-upsert");

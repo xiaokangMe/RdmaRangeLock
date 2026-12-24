@@ -212,6 +212,7 @@ struct BTreeGriffin::Impl {
     struct Worker {Segment lu,lp;};
     std::unique_ptr<Worker[]> workers;
     size_t nworkers=0;
+    bool legacy_batch=false;
     bool conflicts(const Entry& e,bool updates,bool& active,const Entry* skip=nullptr){
         for(size_t i=0;i<nworkers;++i){
             auto& seg=updates?workers[i].lu:workers[i].lp;
@@ -332,10 +333,11 @@ BTreeGriffin::~BTreeGriffin(){
     impl_->stopping=true;
     if(impl_->sync.joinable())impl_->sync.join();
 }
-void BTreeGriffin::enable_ppl(size_t workers){
+void BTreeGriffin::enable_ppl(size_t workers,bool legacy_batch){
     if(!workers || impl_->initialized || impl_->baseline)throw std::invalid_argument("invalid PPL configuration");
     impl_->workers=std::make_unique<Impl::Worker[]>(workers);
     impl_->nworkers=workers;
+    impl_->legacy_batch=legacy_batch;
 }
 void BTreeGriffin::enable_rescan_baseline(){
     if(impl_->initialized)throw std::logic_error("baseline selected after initialization");
@@ -475,7 +477,10 @@ void BTreeGriffin::Transaction::finish(bool commit) noexcept{
                 first->cell->writer.store(nullptr);
             }
             first->status.store(commit?Entry::Committed:Entry::Aborted);
-            try{p->release(update?w.lu:w.lp,update);}
+            // Only the owner drains its own segment. Publish the ordered
+            // update before advancing the head, even for a partial batch.
+            // Waiting for another 7 writes can deadlock a subsequent scan.
+            try{p->release(update?w.lu:w.lp,update,!p->legacy_batch);}
             catch(...){p->failed=true;}
         }
         p=nullptr;

@@ -1,4 +1,5 @@
 #include "txn/attempt_window.h"
+#include "txn/window_metrics.h"
 #include "concurrency_control/leaf_range_kvl/leaf_range_kvl.h"
 #include "workload/workload.h"
 #include "system/standalone/kvl_adapter.h"
@@ -25,6 +26,7 @@ namespace {
 struct Config {
     std::uint64_t keys = 2097152, trace_txns = 5000, ops = 1, width = 100, seed = 8;
     unsigned threads = 32, order = 128, max_attempts = 1000, wait_timeout_ms = 100;
+    rrl::InsertPlacement placement{};
     double theta = 0.99, warmup = 10, duration = 10;
     std::string isolation = "read-committed";
     std::string wait_policy = "no-wait";
@@ -63,6 +65,7 @@ Trace convert_trace(const rrl::WorkloadTrace& source) {
 
 
 struct alignas(64) Stats {
+    rrl::WindowMetrics window;
     std::uint64_t commits = 0, late_commits = 0, attempts = 0;
     std::uint64_t aborted = 0, late_aborts = 0;
     std::uint64_t conflicts = 0, exhausted = 0, unfinished = 0, errors = 0;
@@ -71,6 +74,7 @@ struct alignas(64) Stats {
     double elapsed = 0, drain = 0;
     Stats& operator+=(const Stats& x) {
 #define SUM(f) f += x.f
+        window+=x.window;
         SUM(commits); SUM(late_commits); SUM(attempts); SUM(conflicts); SUM(exhausted);
         SUM(aborted); SUM(late_aborts);
         SUM(unfinished); SUM(errors); SUM(wound_aborts);
@@ -83,6 +87,7 @@ struct alignas(64) Stats {
 
 Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
           std::atomic<std::uint64_t>& rid, rrl::OfficialYcsbEStream* stream) {
+    if(seconds==0)return {}; // no RPC warmup phase was negotiated
     std::atomic<unsigned> ready{0};
     std::atomic<bool> go{false};
     Clock::time_point deadline;
@@ -155,9 +160,13 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                         if (status == Status::Ok && !expired && Clock::now() < deadline) {
                             const auto commit_status = index.commit(*tx);
                             if (commit_status == Status::Conflict) {
-                                if (Clock::now() < deadline) ++s.aborted; else ++s.late_aborts;
+                                const auto ended=Clock::now();
+                                if (ended < deadline) {
+                                    ++s.aborted;
+                                    if(request)s.window.finish(*request,c.placement,false,attempts==c.max_attempts,0,ended-started);
+                                } else ++s.late_aborts;
                                 ++s.conflicts;
-                                if (Clock::now() >= deadline) {
+                                if (ended >= deadline) {
                                     ++s.unfinished;
                                     done = true;
                                     return false;
@@ -168,8 +177,10 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                             if (commit_status != Status::Ok)
                                 throw std::runtime_error("commit failed");
                             committed = true;
-                            if (Clock::now() < deadline) {
+                            const auto ended=Clock::now();
+                            if (ended < deadline) {
                                 ++s.commits;
+                                if(request)s.window.finish(*request,c.placement,true,false,rows,ended-started);
                                 s.scans += scans;
                                 s.inserts += inserts;
                                 s.rows += rows;
@@ -186,6 +197,7 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                         const auto ended=Clock::now();
                         if (ended < deadline) {
                             ++s.aborted;
+                            if(request)s.window.finish(*request,c.placement,false,attempts==c.max_attempts,0,ended-started);
                             if (status==Status::Conflict && !expired)
                                 index.observe_failure(std::chrono::duration_cast<std::chrono::nanoseconds>(ended-started).count());
                         } else ++s.late_aborts;
@@ -195,7 +207,7 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                             throw std::runtime_error("unexpected operation status " +
                                                      std::to_string(int(status)));
                         }
-                        if (expired || Clock::now() >= deadline) {
+                        if (expired || ended >= deadline) {
                             ++s.unfinished;
                             done = true;
                             return false;
@@ -230,7 +242,7 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
 }
 
 void stats_json(const Stats& s) {
-    std::cout << "{\"commits\":" << s.commits << ",\"tps\":" << s.commits / s.elapsed
+    std::cout << "{\"commits\":" << s.commits << ",\"tps\":" << (s.elapsed>0 ? s.commits / s.elapsed : 0)
               << ",\"late_commits\":" << s.late_commits << ",\"attempts\":" << s.attempts
               << ",\"aborted\":" << s.aborted << ",\"late_aborts\":" << s.late_aborts
               << ",\"conflicts\":" << s.conflicts << ",\"wound_aborts\":" << s.wound_aborts
@@ -239,6 +251,17 @@ void stats_json(const Stats& s) {
               << ",\"committed_scans\":" << s.scans << ",\"committed_inserts\":" << s.inserts
               << ",\"late_inserts\":" << s.late_inserts
               << ",\"committed_scan_rows\":" << s.rows << ",\"checksum\":" << s.checksum
+              << ",\"final_rollbacks\":" << s.window.final_rollbacks
+              << ",\"committed_scan_ns\":" << s.window.committed_scan_ns
+              << ",\"committed_insert_ns\":" << s.window.committed_insert_ns
+              << ",\"aborted_attempt_ns\":" << s.window.aborted_attempt_ns
+              << ",\"scan_attempts\":" << s.window.scan_attempts
+              << ",\"insert_attempts\":" << s.window.insert_attempts
+              << ",\"scan_rollbacks\":" << s.window.scan_rollbacks
+              << ",\"insert_rollbacks\":" << s.window.insert_rollbacks
+              << ",\"hot_inserts\":" << s.window.hot_inserts
+              << ",\"hot_fallbacks\":" << s.window.hot_fallbacks
+              << ",\"hot_offset_sum\":" << s.window.hot_offset_sum
               << ",\"window_s\":" << s.elapsed << ",\"drain_s\":" << s.drain << "}";
 }
 }  // namespace
@@ -248,6 +271,7 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
                                        const rrl::PolicyRunConfig& policy,
                                        std::size_t order, bool double_range, rrl::OfficialYcsbEStream* stream, bool middle, bool spin_keys, bool adaptive, bool latch_only, bool gap) try {
     Config c;
+    c.placement=workload.insert_placement;
     c.keys = workload.key_count;
     c.trace_txns = workload.transaction_count;
     c.ops = 1;
@@ -313,6 +337,7 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
               << "{\"algorithm\":\"" << algorithm << "\",\"isolation\":\"" << c.isolation << "\""
               << ",\"wait_policy\":\"" << c.wait_policy << "\",\"theta\":" << c.theta
               << ",\"keys\":" << c.keys << ",\"threads\":" << c.threads
+              << ",\"insert_placement\":\"" << rrl::insert_placement_name(c.placement) << "\""
               << ",\"configured_txns\":" << c.trace_txns
               << ",\"stream_keys_wait\":\"" << (stream ? (spin_keys ? "spin-both" : "blocking") : "n/a") << "\""
               << ",\"transaction_source\":\"" << (stream ? "generated-stream" : "finite-trace") << "\""

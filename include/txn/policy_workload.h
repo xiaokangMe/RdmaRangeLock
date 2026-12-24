@@ -21,6 +21,8 @@ struct PolicyRunConfig {
     // Opt-in flat named-key table for Lomet/Graefe read/update locks.
     bool named_fast_locks{false};
     bool stream_key_slots{true};
+    bool stream_batch{true}, stream_filter{true};
+    bool kvl_instant{true}, ppl_legacy_batch{false};
     bool key_latency{true},key_statistics{true};
     std::string hierarchy_lock_table{"auto"};
     bool hierarchy_latency{true},hierarchy_statistics{true};

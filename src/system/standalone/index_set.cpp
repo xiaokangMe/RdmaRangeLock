@@ -26,7 +26,7 @@ StandaloneIndexSet::StandaloneIndexSet(
         if (v1_.init(order) != RCOK) throw std::invalid_argument("v1 init failed");
         index_ = &v1_;
     } else if (name == "griffin") {
-        if(policy.griffin_ppl)griffin_.enable_ppl(workload.threads);
+        if(policy.griffin_ppl)griffin_.enable_ppl(workload.threads,policy.ppl_legacy_batch);
         if(policy.bw_rescan)griffin_.enable_rescan_baseline();
         if (griffin_.init(order) != RCOK) throw std::invalid_argument("griffin init failed");
         index_ = &griffin_;

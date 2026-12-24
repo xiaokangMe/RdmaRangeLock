@@ -246,6 +246,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 if(timed)budget=std::min<std::uint64_t>(budget,ns(deadline-attempt_start));
                 const auto begun=begin(cfg.wait_policy,age,budget);
                 if(begun.result!=TxnResult::Ok){++s.lock_errors;++s.failed_transactions;hard=true;stopped=true;return false;}
+                const auto start_rows=s.rows_scanned;
                 const auto id=begun.id;age=begun.age;active_attempt=true;
                 TxnResult outcome=TxnResult::Ok;
                 bool touched=false,pending_stale=false;
@@ -293,6 +294,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                     // A foreign/legacy client or physical-table failure is a
                     // hard error, never an unbounded client conflict retry.
                     if(rc!=RCOK){outcome=TxnResult::Error;return false;}
+                    ++s.lock_grants;
                     return true;
                 };
                 auto acquire_batch=[&](LockMode mode,const std::vector<KeyRangeEnt>& ranges,LockKind kind,
@@ -308,6 +310,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                         if(nc && nc->last_lock_result()==AbortCapacity)++s.lock_capacity_aborts;
                         if(nc && nc->last_lock_result()==AbortGate)++s.lock_gate_aborts;
                         if(r.wait_ns)p.wait.add(r.wait_ns);
+                        if(r.result==TxnResult::Ok)s.lock_grants+=ranges.size();
                         outcome=r.result;p.call.add(ns(Clock::now()-began));
                         return outcome==TxnResult::Ok;
                     }
@@ -318,6 +321,20 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 };
                 auto acquire_key_plan=[&]() {
                     auto& plan=key_plans[worker];auto& ranges=record_requests[worker];
+                    // The successor is tested inside the leaf-X guard,
+                    // never before the index mutation without a latch.
+                    const size_t skip=(kvl && cfg.kvl_instant && plan.size()==2 &&
+                        plan.front().mode==LockMode::IX) ? 1 : 0;
+                    if(!cfg.stream_batch && (kvl || composite_tree)) {
+                        for(auto i=skip;i<plan.size();++i) {
+                            const auto& r=plan[i];
+                            if(!acquire(r.mode,r.range,r.kind))return false;
+                            if(r.instant && physical.unlock(id,r.range,r.kind)!=RCOK) {
+                                ++s.lock_release_failures;outcome=TxnResult::Error;return false;
+                            }
+                        }
+                        return true;
+                    }
                     if(composite_tree && lc && cfg.wait_policy==WaitPolicy::NoWait &&
                        plan.size()>1 && plan.front().mode==LockMode::GraefeNS) {
                         ranges.clear();
@@ -328,7 +345,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                         }
                         return acquire_batch(LockMode::GraefeS,ranges,LockKind::GraefeKeyRange,true);
                     }
-                    for(std::size_t first=0;first<plan.size();) {
+                    for(std::size_t first=skip;first<plan.size();) {
                         if(plan[first].instant) {
                             // Lomet insert/delete checks: grant, observe, release.
                             const auto request=plan[first];
@@ -448,6 +465,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                 ++s.scan_calls;
                                 s.rows_scanned+=rows.size();
                                 if(!verified || !detail::same_observation(before,after,true)){
+                                    ++s.validation_aborts;
                                     outcome=TxnResult::Conflict;break;
                                 }
                                 for(const auto& row:rows)
@@ -528,6 +546,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                                 ++s.lock_acquires;
                                 try {griffin_tx.scan(range,rows,paper?paper_limit:0);}
                                 catch(const IndexSyncPending& hit){
+                                    s.tree_access_ns+=ns(Clock::now()-scan_start);
                                     pending_stale=!hit.active;
                                     if(pending_stale)++m.index_pending_aborts;
                                     outcome=TxnResult::Conflict;
@@ -613,7 +632,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                             if(!kvl) {
                             ++s.observe_calls;
                             if(!detail::observe_keys(index,op,after,true,&s.tree_access_ns) ||
-                               !detail::same_observation(before,after,false)){outcome=TxnResult::Conflict;break;}
+                               !detail::same_observation(before,after,false)){++s.validation_aborts;outcome=TxnResult::Conflict;break;}
                             }
                         }
                         if(cfg.protocol==PolicyProtocol::Precision) {
@@ -730,9 +749,20 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                         rc=index.insert_duplicate_guarded(pending.front().key,
                             const_cast<std::uint64_t*>(pending.front().value),
                             [&](const IndexKeyNeighbors& current) {
-                                return current.present==n.present && (n.present ||
-                                    (current.has_successor==n.has_successor &&
-                                     (!n.has_successor || current.successor==n.successor)));
+                                if(current.present!=n.present || (!n.present &&
+                                   (current.has_successor!=n.has_successor ||
+                                    (n.has_successor && current.successor!=n.successor)))) {
+                                    ++s.validation_aborts;return false;
+                                }
+                                if(n.present || !cfg.kvl_instant)return true;
+                                const auto start=Clock::now();
+                                ++s.lock_acquires;
+                                const auto probe=static_cast<StreamKeyLocks&>(physical)
+                                    .instant_successor(id,key_plans[worker].front().range);
+                                p.call.add(ns(Clock::now()-start));
+                                if(probe==RCOK){++s.lock_grants;return true;}
+                                if(probe!=AbortConflict)throw std::logic_error("invalid KVL successor probe");
+                                return false;
                             });
                         if(rc==Abort) {
                             if(retained)values[worker].pop_back();
@@ -765,6 +795,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                     const auto finish=Clock::now();
                     if(finish<deadline){
                         ++s.committed;
+                        if(cfg.official_ycsb_e_stream)
+                            s.window.finish(txn,trace.config().insert_placement,true,false,
+                                            s.rows_scanned-start_rows,finish-attempt_start);
                         if(paper && txn.operations.front().kind==OperationKind::Insert)++m.paper_insert_c;
                         if(paper && txn.operations.front().kind==OperationKind::RangeRead)++m.paper_scan_c;
                     }
@@ -773,8 +806,12 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                     p.attempt.add(ns(finish-attempt_start));p.logical.add(ns(finish-logical_start));return false;
                 }
                 if(early_in_attempt)++m.deneva_partial_write_aborts;
-                if(Clock::now()<deadline){
+                const auto ended=Clock::now();
+                if(ended<deadline){
                     ++s.aborted;
+                    if(cfg.official_ycsb_e_stream)
+                        s.window.finish(txn,trace.config().insert_placement,false,
+                                        attempt+1==cfg.max_attempts,0,ended-attempt_start);
                     if(paper && txn.operations.front().kind==OperationKind::Insert)++m.paper_insert_r;
                     if(paper && txn.operations.front().kind==OperationKind::RangeRead)++m.paper_scan_r;
                 }else ++s.late_aborts;
@@ -873,6 +910,8 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
     for(const auto& p:parts) {
         const auto& s=p.stats;const auto& m=s.policy;
 #define SUM(f) result.f+=s.f
+        result.window+=s.window;
+        SUM(validation_aborts);SUM(lock_grants);
         SUM(transactions);SUM(committed);SUM(late_commits);SUM(aborted);SUM(late_aborts);SUM(operations);SUM(reads);SUM(updates);SUM(inserts);SUM(deletes);
         SUM(range_reads);SUM(rows_found);SUM(rows_scanned);SUM(rows_rechecked);
         SUM(observe_calls);SUM(scan_calls);SUM(tree_access_ns);SUM(insert_ns);

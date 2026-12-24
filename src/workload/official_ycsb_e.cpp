@@ -412,7 +412,31 @@ struct OfficialYcsbEStream::Impl {
         }
         try {
             const auto mode=config.insert_placement;
-            if(mode!=InsertPlacement::HotUnique) {
+            if(mode==InsertPlacement::HotUnique) {
+                // Keep placing new keys before the first committed successor.
+                // This preserves overlap even after many more inserts than the
+                // scan length. The owning partition serializes reservations;
+                // outstanding keys stay invisible to scans until publication.
+                auto& part=parts[hot>>shift];
+                std::unique_lock<std::shared_mutex> lock(part.mutex);
+                const auto limit=std::min(hot+(idx_key_t{1}<<32),
+                                          hot|((idx_key_t{1}<<shift)-1));
+                auto candidate=limit;
+                if(limit>hot) {
+                    std::size_t zero=0;
+                    idx_key_t successor=0;
+                    if(part.endpoint(hot+1,zero,successor))
+                        candidate=std::min(candidate,successor-1);
+                }
+                while(candidate>hot && std::any_of(part.pending.begin(),part.pending.end(),
+                    [&](const Pending& x){return x.physical==candidate;}))--candidate;
+                // Never silently redirect a saturated hot insert to another key.
+                if(candidate<=hot)
+                    throw std::overflow_error("aligned hot gap exhausted");
+                part.reserve({id,candidate,logical});
+                return candidate;
+            }
+            if(mode!=InsertPlacement::HotUniqueLegacy) {
                 auto key=mode==InsertPlacement::HashedSequence ? ycsb_string_order_key(logical) : hot;
                 auto& part=parts[key>>shift];
                 std::unique_lock<std::shared_mutex> lock(part.mutex);
@@ -531,7 +555,8 @@ struct OfficialYcsbEStream::Impl {
             auto rank=choose(rng,snap,seed);
             Operation op;
             op.kind=OperationKind::RangeRead;
-            op.key=ycsb_string_order_key(ycsb_hash_key(rank));
+            op.key=ycsb_string_order_key(config.insert_placement==InsertPlacement::HotUnique
+                ? rank : ycsb_hash_key(rank));
             op.value=uint64_t(tx.txn_id)<<32;
             if(workload_detail::fraction_scan_enabled()) {
                 constexpr idx_key_t space=idx_key_t{1}<<63;
@@ -590,6 +615,7 @@ bool OfficialYcsbEStream::next(std::size_t worker,TransactionTrace& transaction,
     transaction.operations.clear();
     transaction.operations.reserve(1);
     transaction.scan_count=0;
+    transaction.insert_anchor=0;
     transaction.txn_id=state.next_txn_id.fetch_add(1,std::memory_order_relaxed);
     const auto seed=state.config.seed + transaction.txn_id * 0x9e3779b97f4a7c15ULL;
     std::mt19937_64 random(seed);
@@ -603,6 +629,7 @@ bool OfficialYcsbEStream::next(std::size_t worker,TransactionTrace& transaction,
     Impl::Snapshot snap{};
     auto hot=state.config.insert_placement==InsertPlacement::HashedSequence ?
         0 : ycsb_string_order_key(state.choose(random,snap,seed));
+    transaction.insert_anchor=hot;
     auto physical_key=state.reserve(transaction.txn_id,hot);
     transaction.operations.push_back({OperationKind::Insert,physical_key,physical_key,
                                       std::uint64_t(transaction.txn_id)<<32});

@@ -196,6 +196,21 @@ static int run(int argc, char** argv) {
     const bool compact_key=compact_key_supported && policy.key_lock_table!="generic";
     if(policy.precision_lock_table!="auto" && cc!="precision-lock")
         throw std::invalid_argument("precision-lock-table is for local precision-lock only");
+    StreamKeyLocks::Rejections before_reject{},rejected{};
+    auto execute_slots=[&](StreamKeyLocks& locks){
+        const auto previous=policy.measurement_begin;
+        policy.measurement_begin=[&]{
+            if(previous)previous();
+            before_reject=locks.rejections();
+        };
+        auto result=run_policy_workload(*index,locks,trace,policy);
+        policy.measurement_begin=previous;
+        rejected=locks.rejections();
+        rejected.scan_writer-=before_reject.scan_writer;
+        rejected.writer_scan-=before_reject.writer_scan;
+        rejected.writer_writer-=before_reject.writer_writer;
+        return result;
+    };
     const bool precision_slots = policy.precision_lock_table=="stream-slots";
     if (precision_slots && (!streamed_ycsb_e || !record_contexts || index_name!="v2" ||
         policy.shared_local_state || policy.txn_state_port || !policy.coordinator_host.empty() ||
@@ -374,14 +389,14 @@ static int run(int argc, char** argv) {
         } else {
             if (precision_slots) {
                 StreamKeyLocks locks(record_contexts, LockKind::PrecisionPredicate, 1);
-                stats = run_policy_workload(*index, locks, trace, policy);
+                stats=execute_slots(locks);
                 if (locks.get_lock_count()) ++stats.lock_release_failures;
             } else if (stream_slots) {
                 const auto kind = kvl ? LockKind::NextKey : policy.protocol == PolicyProtocol::LometKrl ?
                     LockKind::LometKeyRange : LockKind::GraefeKeyRange;
                 StreamKeyLocks locks(record_contexts, kind,
-                    std::min<std::size_t>(config.range_length, 256) + 2);
-                stats = run_policy_workload(*index, locks, trace, policy);
+                    std::min<std::size_t>(config.range_length, 256) + 2, policy.stream_filter);
+                stats=execute_slots(locks);
                 if (locks.get_lock_count()) ++stats.lock_release_failures;
             } else if (policy.named_fast_locks &&
                 (policy.protocol == PolicyProtocol::LometKrl ||
@@ -487,6 +502,8 @@ static int run(int argc, char** argv) {
         std::cout << ",hierarchy_lock_table,hierarchy_lock_bytes,hierarchy_state_bytes,hierarchy_held_capacity_bytes,hierarchy_lease_bytes,hierarchy_plan_bytes,hierarchy_cas_retries,hierarchy_implicit_root,hierarchy_padded,hierarchy_latency,hierarchy_statistics";
         std::cout << ",retry_backoff,retry_backoff_count,retry_backoff_total_ns,committed_read_only,committed_with_writes";
         std::cout << ",stream_keys_wait";
+        const bool audited=official_stream && (stream_slots || precision_slots || citron_stream || (griffin_lists && !policy.bw_rescan));
+        if(audited)std::cout<<",window_schema,index_impl,stream_batch,stream_filter,kvl_instant,ppl_legacy_batch,slot_granted_components,scan_vs_writer,writer_vs_scan,writer_vs_writer,validation_aborts,final_rollbacks,committed_scans,committed_inserts,committed_scan_rows,committed_scan_ns,committed_insert_ns,aborted_attempt_ns,scan_attempts,insert_attempts,scan_rollbacks,insert_rollbacks,hot_inserts,hot_fallbacks,hot_offset_sum";
         if(paper)std::cout<<",paper_insert_c,paper_insert_r,paper_scan_c,paper_scan_r";
         std::cout << '\n';
         std::cout << workload_label << ',' << index_name << ',' << cc_label << ',' << config.threads << ','
@@ -553,7 +570,7 @@ static int run(int argc, char** argv) {
                   << ',' << (paper?"uniform-40bit":ycsb?WorkloadTrace::key_distribution(config):"not-applicable")
                   << ',' << (policy.griffin_paper=="ppl-heavy"?"one-64th-space":paper?"quarter-space-limit-100":official_ycsb_e(config.kind)?scan_semantics:is_ycsb_e(config.kind)?"fixed-key-width-clipped":"not-applicable")
                   << ',' << (paper?"uniform":config.request_distribution) << ',' << config.hotspot_data_fraction << ',' << config.hotspot_opn_fraction
-                  << ',' << (paper?"uniform-40bit":deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ',' << workload_key_scale(config) << ',' << index->size()
+                  << ',' << (paper?"uniform-40bit":deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?(official_stream?insert_placement_name(config.insert_placement):"hashed-sequence"):"legacy-upsert") << ',' << workload_key_scale(config) << ',' << index->size()
                   << ',' << (paper?"griffin-paper-stream":official_stream ? "generated-stream" : "finite-trace") << ',' << stats.late_commits << ',' << stats.late_aborts;
         std::cout << ',' << rdma_diag.slots_per_shard;
         for(std::size_t shard=0;shard<kRemoteLockShards;++shard)
@@ -622,6 +639,35 @@ static int run(int argc, char** argv) {
                   << ',' << stats.policy.retry_backoff_count << ',' << stats.policy.retry_backoff_ns
                   << ',' << stats.policy.committed_read_only << ',' << stats.policy.committed_with_writes;
         std::cout << ',' << (official_stream ? (spin_keys ? "spin-both" : "blocking") : "n/a");
+        if(audited){
+            const auto& w=stats.window;
+            if(w.committed_scans+w.committed_inserts!=stats.committed ||
+               w.scan_attempts+w.insert_attempts!=stats.committed+stats.aborted)
+                throw std::logic_error("inconsistent streaming window counters");
+            std::cout<<",window-v2,"<<index_name<<','<<(stream_slots?(policy.stream_batch?"1":"0"):"NA")
+                     <<','<<(stream_slots?(policy.stream_filter?"1":"0"):"NA")
+                     <<','<<(kvl?(policy.kvl_instant?"1":"0"):"NA")
+                     <<','<<(policy.griffin_ppl?(policy.ppl_legacy_batch?"1":"0"):"NA")
+                     <<','<<((stream_slots||precision_slots)?std::to_string(stats.lock_grants):"NA")
+                     <<','<<((stream_slots||precision_slots)?std::to_string(rejected.scan_writer):"NA")
+                     <<','<<((stream_slots||precision_slots)?std::to_string(rejected.writer_scan):"NA")
+                     <<','<<((stream_slots||precision_slots)?std::to_string(rejected.writer_writer):"NA")
+                     <<','<<stats.validation_aborts
+                     <<','<<w.final_rollbacks
+                     <<','<<w.committed_scans
+                     <<','<<w.committed_inserts
+                     <<','<<w.committed_scan_rows
+                     <<','<<w.committed_scan_ns
+                     <<','<<w.committed_insert_ns
+                     <<','<<w.aborted_attempt_ns
+                     <<','<<w.scan_attempts
+                     <<','<<w.insert_attempts
+                     <<','<<w.scan_rollbacks
+                     <<','<<w.insert_rollbacks
+                     <<','<<w.hot_inserts
+                     <<','<<w.hot_fallbacks
+                     <<','<<w.hot_offset_sum;
+        }
         if(paper)std::cout<<','<<stats.policy.paper_insert_c<<','<<stats.policy.paper_insert_r
                           <<','<<stats.policy.paper_scan_c<<','<<stats.policy.paper_scan_r;
         std::cout << '\n';
@@ -684,7 +730,7 @@ static int run(int argc, char** argv) {
                   << ",hotspot_data_fraction=" << config.hotspot_data_fraction << ",hotspot_opn_fraction=" << config.hotspot_opn_fraction
                   << ",zipf_theta=" << std::setprecision(17) << config.zipf_theta
                   << ",keys=" << config.key_count << ",trace_txns=" << (paper?0:config.transaction_count)
-                  << ",ycsb_insert_behavior=" << (paper?"uniform-40bit":deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?"official-hashed-sequence":"legacy-upsert") << ",key_scale=" << workload_key_scale(config) << ",index_entries_final=" << index->size()
+                  << ",ycsb_insert_behavior=" << (paper?"uniform-40bit":deneva_insert_trace(config)?"deneva":official_ycsb_e(config.kind)?(official_stream?insert_placement_name(config.insert_placement):"hashed-sequence"):"legacy-upsert") << ",key_scale=" << workload_key_scale(config) << ",index_entries_final=" << index->size()
                   << ",ops_per_txn=" << workload_operations_per_transaction(config) << ",range=" << config.range_length
                   << ",seed=" << config.seed << ",ycsb_unique_keys=" << config.ycsb_unique_keys
                   << ",index=" << index_name << ",cc=" << cc_label

@@ -1,4 +1,7 @@
 #include "txn/policy_workload.h"
+#include <unordered_map>
+#include "concurrency_control/citron/stream.h"
+#include "../src/workload/official_ycsb_e.h"
 #include "concurrency_control/lock_manager/stream_key_locks.h"
 #include "concurrency_control/griffin/griffin.h"
 #include "concurrency_control/leaf_range_kvl/leaf_range_kvl.h"
@@ -213,6 +216,208 @@ static void kvl_revalidation(){
             check(rows[i].key==refrows[i].key && rows[i].value==refrows[i].value,"KVL row mismatch");
     }
 }
+static void citron_check(bool bakery){
+    citron::LockManagerConfig cfg; cfg.max_sessions=2; cfg.no_wait=!bakery; cfg.tree_height=11;
+    citron::Stream s(cfg,11); s.prepare_lock_thread(0);
+    auto u=idx_key_t(1)<<s.key_shift();
+    for(auto c:{Case{0,1,0},Case{u-1,u+1,u},Case{28*u,136*u,80*u},Case{(1ULL<<63)-8,1ULL<<63,(1ULL<<63)-1}}){
+        auto r=KeyRangeEnt::half_open(c.lo,c.hi),x=KeyRangeEnt::point(c.key);
+        for(int scenario=0;scenario<3;scenario++){
+            bool rev=scenario==1;
+            auto take=[&](bool writer,txnid_t id){if(scenario==2)writer=false;return s.lock(id,writer?LockMode::X:LockMode::S,writer?x:r,LockKind::Predicate,nullptr);};
+            check(take(rev,1)==RCOK,"owner");
+            std::promise<void> start;
+            auto f=std::async(std::launch::async,[&]{s.prepare_lock_thread(1);start.set_value();
+                auto rc=take(!rev,2);check(s.unlock_all(2)==RCOK,"waiter unlock");return rc;});
+            start.get_future().wait();
+            if(bakery)check(f.wait_for(std::chrono::milliseconds(12))==std::future_status::timeout,"early grant");
+            else check(f.get()==AbortConflict,"nowait escaped");
+            check(s.unlock_all(1)==RCOK,"owner unlock");
+            if(bakery)check(f.get()==RCOK,"late grant");
+            check(!s.get_lock_count(),"leak");
+        }
+    }
+    auto d=s.diagnostics();
+    std::cout<<"Citron bakery="<<bakery<<" queued="<<d.queued<<" abort="<<d.lock_aborts<<" grants="<<d.lock_grants<<std::endl;
+    check(d.lock_grants==(bakery?24:12),"Citron grants");
+}
+static std::vector<bool> kvanswers;
+static void grid(PolicyProtocol p, LockKind kind,bool filter,bool batch_enabled){
+    bool kv=p==PolicyProtocol::AriesKvl,pr=p==PolicyProtocol::Precision;
+    BTreeLatch t;seed(t);StreamKeyLocks s(2,kind,20,filter);
+    unsigned in=0,out=0,extra=0,miss=0,diff=0;
+    auto writer=[&](idx_key_t k,txnid_t id){
+        if(pr)return s.lock(id,LockMode::X,KeyRangeEnt::point(k),LockKind::PrecisionWrite,nullptr);
+        Operation op{OperationKind::Insert,k,k,0};
+        detail::KeyObservation obs;
+        check(detail::observe_keys(t,op,obs),"neighbors");
+        std::vector<detail::KeyRequest> plan;detail::key_plan(op,obs,p,plan);
+        if(kv)check(s.lock(id,LockMode::X,KeyRangeEnt::point(id),LockKind::Record,nullptr)==RCOK,"RID");
+        for(auto& q:plan){
+            auto rc=s.lock(id,q.mode,q.range,q.kind,nullptr);
+            if(rc!=RCOK)return rc;
+            if(q.instant)check(s.unlock(id,q.range,q.kind)==RCOK,"instant");
+        }
+        return RCOK;
+    };
+    check(writer(22,2)==RCOK,"w1");auto w=writer(27,3);check(w==RCOK||w==AbortConflict,"w2");
+    std::cout<<"same_gap_22_27_blocked="<<(w==AbortConflict)<<" ";
+    check(s.unlock_all(2)==RCOK&&s.unlock_all(3)==RCOK&&!s.get_lock_count(),"release");
+    for(idx_key_t a=0;a<105;a+=5)for(idx_key_t b=a+1;b<=110;b+=4)for(idx_key_t k=0;k<=110;k++){
+        if(k&&k<=90&&k%10==0)continue;
+        auto range=KeyRangeEnt::half_open(a,b);
+        auto take=[&](bool scan)->RC{
+            txnid_t id=scan?2:3;
+            if(pr)return s.lock(id,scan?LockMode::S:LockMode::X,scan?range:KeyRangeEnt::point(k),scan?kind:LockKind::PrecisionWrite,nullptr);
+            Operation op{scan?OperationKind::RangeRead:OperationKind::Insert,scan?a:k,scan?b:k,0};
+            detail::KeyObservation obs;
+            if(scan)check(detail::observe_kvl_scan(t,range,obs,nullptr,kv?nullptr:&t),"plan");
+            else check(detail::observe_keys(t,op,obs),"neighbors");
+            std::vector<detail::KeyRequest> plan;detail::key_plan(op,obs,p,plan);
+            if(scan){
+                if(!batch_enabled){
+                    for(auto& q:plan){
+                        auto rc=s.lock(id,q.mode,q.range,q.kind,nullptr);
+                        if(rc!=RCOK)return rc;
+                    }
+                    return RCOK;
+                }
+                std::vector<KeyRangeEnt> batch;
+                for(auto& q:plan)batch.push_back(q.range);
+                if(batch.size()>1 && plan.front().mode==LockMode::GraefeNS)return s.lock_graefe_scan(id,batch);
+                return s.lock_batch(id,plan.at(0).mode,batch,kind,nullptr);
+            }
+            if(kv)check(s.lock(id,LockMode::X,KeyRangeEnt::point(id),LockKind::Record,nullptr)==RCOK,"RID");
+            for(auto& q:plan){
+                auto rc=s.lock(id,q.mode,q.range,q.kind,nullptr);
+                if(rc!=RCOK)return rc;
+                if(q.instant)check(s.unlock(id,q.range,q.kind)==RCOK,"instant");
+            }
+            return RCOK;
+        };
+        for(bool rev:{false,true}){
+            check(take(rev)==RCOK,"first");
+            auto rc=take(!rev);
+            check(rc==RCOK || rc==AbortConflict,"rc");
+            if(kv)kvanswers.push_back(rc==RCOK);else diff+=(kvanswers.at(in+out)!=(rc==RCOK));
+            if(a<=k&&k<b){++in;miss+=rc==RCOK;}else{++out;extra+=rc==AbortConflict;}
+            check(s.unlock_all(2)==RCOK&&s.unlock_all(3)==RCOK&&!s.get_lock_count(),"release");
+        }
+    }
+    std::cout<<"inside="<<in<<" missed="<<miss<<" outside="<<out<<" conservative="<<extra<<" diff_vs_kvl="<<diff<<std::endl;
+    check(!miss,"missed inside");
+    check((w==AbortConflict)==(p==PolicyProtocol::GraefeModes),"gap compatibility");
+    check(extra==(pr?0u:p==PolicyProtocol::GraefeModes?5372u:7888u),"outside decisions");
+    if(p==PolicyProtocol::LometKrl)check(!diff,"next key decisions changed");
+}
+static void ppl_state(bool write_first,bool legacy=false){
+    BTreeGriffin tree;tree.enable_ppl(1,legacy);seed(tree);tree.prepare_thread(0,1);
+    auto r=KeyRangeEnt::half_open(21,29);
+    auto read=[&](bool expect){
+        BTreeGriffin::Transaction tx(&tree,0);std::vector<KeyValue> rows;
+        try{tx.scan(r,rows);}catch(const IndexSyncPending& e){check(!e.active,"active writer unexpected");tx.finish(false);return false;}
+        check(rows.size()==size_t(expect),"PPL visibility");tx.finish(true);return true;
+    };
+    auto write=[&]{
+        BTreeGriffin::Transaction tx(&tree,0);auto rc=tx.write({25,&value,false});
+        check(rc==RCOK||rc==AbortConflict,"write status");tx.finish(rc==RCOK);return rc==RCOK;
+    };
+    check(write_first?write():read(false),"first");
+    int n=0;
+    while(n<1000 && !(write_first?read(true):write()))++n;
+    tree.wait_synced();
+    bool ok=write_first?read(true):(n==1000?write():true);
+    tree.wait_synced();
+    std::cout<<"PPL legacy="<<legacy<<" one worker "<<(write_first?"insert->scan":"scan->insert")<<" rejected="<<n<<" after drain="<<ok<<std::endl;
+    check(ok && n==(legacy?1000:0),"unexpected PPL progress");
+}
+static void generator(bool legacy){
+    unsetenv("RRL_YCSBE_SCAN_1_64");
+    WorkloadConfig c;c.kind=WorkloadKind::YcsbE;c.key_count=100000;c.transaction_count=10000;
+    c.seed=8;c.zipf_theta=1.5;c.request_distribution="zipfian";c.insert_placement=legacy?InsertPlacement::HotUniqueLegacy:InsertPlacement::HotUnique;
+    OfficialYcsbEStream stream(c,1,false,true);workload_detail::OfficialYcsbEKeyChooser picker(c);
+    std::set<idx_key_t> keys,empty;
+    for(idx_key_t i=0;i<c.key_count;i++)keys.insert(ycsb_string_order_key(i));
+    unsigned ins=0,scans=0,fb=0,same=0,first=0,checked=0,hits=0;
+    std::unordered_map<idx_key_t,idx_key_t> last_fence;
+    TransactionTrace t;
+    for(int j=0;j<300000;j++){
+        check(stream.next(0,t,std::chrono::steady_clock::time_point::max()),"next");
+        auto& o=t.operations.at(0);
+        std::mt19937_64 rng(c.seed+t.txn_id*0x9e3779b97f4a7c15ULL);
+        auto read=std::bernoulli_distribution(.95)(rng);
+        auto k=picker.next(rng,c.key_count+ins-1,c.key_count+ins,empty);
+        auto hot=ycsb_string_order_key(k);
+        if(read){
+            ++scans;
+            check(o.kind==OperationKind::RangeRead && o.key==(legacy?ycsb_string_order_key(ycsb_hash_key(k)):hot),"read mapping");
+            auto it=keys.lower_bound(o.key);
+            auto left=std::uniform_int_distribution<size_t>(1,100)(rng);
+            idx_key_t end=o.key+1;
+            while(it!=keys.end()&&left){end=*it+1;++it;--left;}
+            if(it!=keys.end())end=*it;
+            check(end==o.end_key,"endpoint");
+            same+=(o.key<=hot && hot<end);
+            // Save an actual scan, then test the next real insert drawn
+            // at that logical anchor, independently of the chosen mapping.
+            last_fence[k]=end;
+        }else{
+            ++ins;
+            check(o.kind==OperationKind::Insert&&keys.insert(o.key).second,"unique");
+            check(t.insert_anchor==hot,"anchor");
+            if(auto it=last_fence.find(k);it!=last_fence.end()){
+                ++checked;
+                hits+=((legacy?ycsb_string_order_key(ycsb_hash_key(k)):hot)<=o.key && o.key<it->second);
+                last_fence.erase(it);
+            }
+            if(o.key<hot||o.key>hot+(legacy?4096ULL:(1ULL<<32))){if(!fb)first=ins;++fb;}
+        }
+        stream.complete(0,t,true);
+    }
+    std::cout<<"paired scans/inserts="<<checked<<" covered="<<hits<<std::endl;
+    check(checked>4096 && (legacy? hits<checked : hits==checked),"paired key coverage");
+    if(legacy)check(fb>0 && same<scans,"legacy controls");
+    else check(fb==0 && same==scans,"misaligned or exhausted");
+    std::cout<<"legacy="<<legacy<<" stream scans="<<scans<<" same_draw_anchor_in_scan="<<same<<" inserts="<<ins<<" outside_gap="<<fb<<" first_insert_outside="<<first<<std::endl;
+}
+
+// A pre-existing scan blocks the instant probe. A later reader with an
+// obsolete plan must see a changed key list after publication.
+static void instant_probe(bool filter,idx_key_t key){
+    BTreeLatch tree;seed(tree);
+    StreamKeyLocks slots(2,LockKind::NextKey,8,filter);
+    auto range=KeyRangeEnt::half_open(key-1,key+2);
+    detail::KeyObservation before,after,ins;
+    check(detail::observe_kvl_scan(tree,range,before),"read plan");
+    Operation op{OperationKind::Insert,key,key,0};
+    check(detail::observe_keys(tree,op,ins),"insert plan");
+    std::vector<detail::KeyRequest> plan;
+    detail::key_plan(op,ins,PolicyProtocol::AriesKvl,plan);
+    check(plan.size()==2,"expected distinct key");
+    const auto successor=plan.front().range;
+    auto take=[&](txnid_t id,LockMode mode,KeyRangeEnt r,LockKind kind){
+        check(slots.lock(id,mode,r,kind,nullptr)==RCOK,"grant");
+    };
+    take(2,LockMode::S,successor,LockKind::NextKey);
+    take(3,LockMode::X,KeyRangeEnt::point(3),LockKind::Record);
+    take(3,LockMode::IX,plan.back().range,LockKind::NextKey);
+    auto publish=[&]{
+        return tree.insert_duplicate_guarded(key,&value,[&](const IndexKeyNeighbors& current){
+            check(!current.present,"unexpected duplicate");
+            auto rc=slots.instant_successor(3,successor);
+            check(slots.get_lock_count(3)==2,"instant lock leaked");
+            return rc==RCOK;
+        });
+    };
+    check(publish()==Abort && tree.scan_range(range).empty(),"protected insert");
+    check(slots.unlock_all(2)==RCOK && publish()==RCOK,"retry insert");
+    take(4,LockMode::S,successor,LockKind::NextKey);
+    check(detail::observe_kvl_scan(tree,range,after) &&
+        !detail::same_observation(before,after,true),"accepted stale read");
+    check(slots.unlock_all(4)==RCOK && slots.unlock_all(3)==RCOK &&
+          !slots.get_lock_count(),"cleanup");
+}
+
 int main(){
     int failed=0;
     auto run=[&](const char* name,auto f){
@@ -251,5 +456,21 @@ int main(){
     run("Single split",[]{split_guard(leaf::Granularity::Single);});
     run("Double split",[]{split_guard(leaf::Granularity::Double);});
     run("Griffin",[]{griffin(false);});run("Griffin-PPL",[]{griffin(true);});
+
+    run("Middle",[]{for(auto c:cases)deneva(leaf::Granularity::Middle,c);});
+    run("aligned stream",[]{generator(false);generator(true);});
+    run("PPL progress",[]{ppl_state(true);ppl_state(false);ppl_state(true,true);ppl_state(false,true);});
+    run("Citron No-Wait",[]{citron_check(false);});
+    run("Citron Bakery",[]{citron_check(true);});
+    for(bool filter:{false,true}){
+        run("instant IX",[&]{for(auto k:{5,25,99})instant_probe(filter,k);});
+        for(bool batch:{false,true})run("conflict grid",[&]{
+            kvanswers.clear();
+            grid(PolicyProtocol::AriesKvl,LockKind::NextKey,filter,batch);
+            grid(PolicyProtocol::LometKrl,LockKind::LometKeyRange,filter,batch);
+            grid(PolicyProtocol::GraefeModes,LockKind::GraefeKeyRange,filter,batch);
+            grid(PolicyProtocol::Precision,LockKind::PrecisionPredicate,filter,batch);
+        });
+    }
     return failed?1:0;
 }

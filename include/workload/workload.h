@@ -127,6 +127,7 @@ struct Operation { OperationKind kind{OperationKind::Read}; idx_key_t key{0}; id
 struct TransactionTrace { txnid_t txn_id{0}; std::vector<Operation> operations;
     // Single-operation stream only. Zero selects explicit key bounds.
     std::size_t scan_count{0};
+    idx_key_t insert_anchor{0}; // pre-reservation physical key for streaming inserts
 };
 
 class WorkloadTrace {

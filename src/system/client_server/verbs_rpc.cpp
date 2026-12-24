@@ -27,15 +27,15 @@ void check(bool ok,const char* what) {
     if(!ok) throw std::runtime_error(std::string("verbs RPC: ")+what);
 }
 struct Config {
-    U magic=0x52524c5250430001ULL, threads,keys,txns,seed,range,wide,phases;
+    U magic=0x52524c5250430002ULL, threads,keys,txns,seed,range,wide,phases,legacy;
     double theta;
 };
 struct Address { ibv_gid gid; unsigned qpn,psn; };
 enum Kind : U { Start=1, Scan, Insert, Result, Stop, Summary };
 struct Msg {
-    U kind=0,seq=0,id=0,key=0,end=0,value=0,extra=0;
+    U kind=0,seq=0,id=0,key=0,end=0,value=0,extra=0,anchor=0;
 };
-static_assert(sizeof(Msg)==56);
+static_assert(sizeof(Msg)==64);
 template<class T> void control(int fd,T& data,bool write) {
     auto* b=reinterpret_cast<char*>(&data);
     for(size_t left=sizeof(T);left;) {
@@ -145,7 +145,7 @@ struct Session {
 struct Server final : RemoteRequests, Session {
     std::mutex output;
     Server(const WorkloadConfig& c,bool warm,bool wide,const char* host) {
-        check(c.kind==WorkloadKind::YcsbE && c.insert_placement==InsertPlacement::HotUnique &&
+        check(c.kind==WorkloadKind::YcsbE && (c.insert_placement==InsertPlacement::HotUnique || c.insert_placement==InsertPlacement::HotUniqueLegacy) &&
               c.scan_proportion==0.95 && c.threads<=64 && c.threads && c.duration_seconds &&
               c.request_distribution=="zipfian","expected timed eleven-protocol config");
         int fd=socket(AF_INET,SOCK_STREAM,0);
@@ -157,6 +157,7 @@ struct Server final : RemoteRequests, Session {
               !connect(fd,reinterpret_cast<sockaddr*>(&dst),sizeof(dst)),"client bootstrap connect");
         Config hello{};
         hello.threads=c.threads;hello.keys=c.key_count;hello.txns=c.transaction_count;
+        hello.legacy=c.insert_placement==InsertPlacement::HotUniqueLegacy;
         hello.seed=c.seed;hello.range=c.range_length;hello.wide=wide;
         hello.phases=warm?2:1;hello.theta=c.zipf_theta;
         control(fd,hello,true);
@@ -178,7 +179,7 @@ struct Server final : RemoteRequests, Session {
         check((m.kind==Scan || m.kind==Insert) && m.seq==q.seq+1 && m.id>q.last_id &&
               m.extra==q.phase,"request sequence or phase");
         q.seq=m.seq;t.txn_id=q.last_id=m.id;
-        t.scan_count=0;
+        t.scan_count=0;t.insert_anchor=m.anchor;
         t.operations.assign(1,Operation{m.kind==Scan?OperationKind::RangeRead:OperationKind::Insert,
                                        m.key,m.end,m.value});
     }
@@ -207,13 +208,13 @@ int client(int fd) {
     control(fd,h,false);
     check(h.magic==Config{}.magic && h.threads>=1 && h.threads<=64 &&
           (h.keys==2097152 || h.keys==100000) && h.txns==10000 && h.seed==8 &&
-          h.range==100 && h.wide<=1 && (h.phases==1 || h.phases==2) &&
+          h.legacy<=1 && h.range==100 && h.wide<=1 && (h.phases==1 || h.phases==2) &&
           h.theta>=0 && h.theta<=1.5,"unexpected benchmark configuration");
     setenv("RRL_YCSBE_SCAN_1_64",h.wide?"1":"0",1);
     WorkloadConfig c;
     c.kind=WorkloadKind::YcsbE;c.threads=h.threads;c.key_count=h.keys;
     c.transaction_count=h.txns;c.seed=h.seed;c.range_length=h.range;c.zipf_theta=h.theta;
-    c.request_distribution="zipfian";c.insert_placement=InsertPlacement::HotUnique;
+    c.request_distribution="zipfian";c.insert_placement=h.legacy?InsertPlacement::HotUniqueLegacy:InsertPlacement::HotUnique;
     OfficialYcsbEStream stream(c,h.threads,false,true);
     Session session;
     session.setup(fd,h.threads);
@@ -234,7 +235,7 @@ int client(int fd) {
                 generation+=nanos(before);
                 before=Clock::now();
                 q.put({op.kind==OperationKind::Insert?Insert:Scan,++seq,t.txn_id,
-                       op.key,op.end_key,op.value,phase});
+                       op.key,op.end_key,op.value,phase,t.insert_anchor});
                 auto result=q.get();
                 rtt+=nanos(before);
                 check((result.kind==Result || result.kind==Stop) && result.seq==seq &&

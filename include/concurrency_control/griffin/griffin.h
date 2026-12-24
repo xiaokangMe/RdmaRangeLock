@@ -45,7 +45,7 @@ public:
     };
     explicit BTreeGriffin(std::size_t queue_capacity=8192,std::size_t sync_batch_limit=64);
     ~BTreeGriffin() override;
-    void enable_ppl(size_t workers);
+    void enable_ppl(size_t workers,bool legacy_batch=false);
     void enable_rescan_baseline();
     void baseline_scan(const KeyRangeEnt&,std::vector<KeyValue>&,size_t limit=100) const;
     RC init(std::size_t) override;

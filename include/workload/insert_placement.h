@@ -21,18 +21,20 @@ enum class InsertPlacement : std::uint8_t {
     // are spread over the whole keyspace.
     HashedSequence,
     // Non-official: place the record at the physical position of a key drawn from
-    // the access distribution, walking forward to the first free slot so keys
+    // the access distribution, using the right gap in the stream so keys
     // stay unique. Writes land inside the region hot scans cover.
     HotUnique,
     // Non-official: insert directly on the hot key and let the store append a
     // duplicate record (Deneva-style). Keys are no longer unique, so scans
     // return more rows per key.
-    HotDuplicate
+    HotDuplicate,
+    HotUniqueLegacy // pre-alignment, for historical comparisons only
 };
 
 inline const char* insert_placement_name(InsertPlacement placement) {
     switch (placement) {
         case InsertPlacement::HashedSequence: return "hashed-sequence";
+        case InsertPlacement::HotUniqueLegacy: return "hot-unique-legacy";
         case InsertPlacement::HotUnique: return "hot-unique";
         case InsertPlacement::HotDuplicate: return "hot-duplicate";
     }
@@ -48,6 +50,7 @@ inline bool parse_insert_placement(const std::string& text, InsertPlacement& pla
         placement = InsertPlacement::HotUnique;
         return true;
     }
+    if (text == "hot-unique-legacy") { placement=InsertPlacement::HotUniqueLegacy; return true; }
     if (text == "hot-duplicate") {
         placement = InsertPlacement::HotDuplicate;
         return true;
@@ -73,6 +76,7 @@ inline idx_key_t place_insert(InsertPlacement placement, idx_key_t hot_physical,
             return sequential_physical;
         case InsertPlacement::HotDuplicate:
             return hot_physical;
+        case InsertPlacement::HotUniqueLegacy:
         case InsertPlacement::HotUnique: {
             const auto taken = [&](idx_key_t key) {
                 return std::binary_search(initial_keys.begin(), initial_keys.end(), key) ||

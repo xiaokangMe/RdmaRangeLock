@@ -351,6 +351,9 @@ def main() -> int:
     parser.add_argument("--precision-lock-table", choices=("auto", "generic", "compact", "stream-slots", "stream-serial"),
                         default=defaults.get("precision_lock_table", "generic"),
                         help="precision-lock table layout; generic keeps it comparable with the other protocols")
+    parser.add_argument("--griffin-retry-backoff", choices=("adaptive", "off"),
+                        default=defaults.get("griffin_retry_backoff", "adaptive"),
+                        help="Pace classic Griffin retries in streamed YCSB-E only")
     parser.add_argument("--scan-proportions", nargs="+",
                         type=lambda v: scan_fraction(float(v), "scan proportion"),
                         default=defaults.get("scan_proportions", [0.95]), metavar="FRAC",
@@ -440,6 +443,7 @@ def main() -> int:
         "named_fast_locks": named_fast_locks,
         "stream_key_slots": bool(defaults.get("stream_key_slots", True)),
         "precision_lock_table": args.precision_lock_table,
+        "griffin_retry_backoff": args.griffin_retry_backoff,
         "ranges": args.ranges,
         "buckets": args.buckets,
         "request_distribution": args.request_distribution,
@@ -542,6 +546,8 @@ def main() -> int:
                 command += ["--stream-key-slots", "0"]
         if case["cc"] == "precision-lock":
             command += ["--precision-lock-table", args.precision_lock_table]
+        if case["cc"] == "griffin" and case["workload"] == "ycsb-e" and args.duration:
+            command += ["--retry-backoff", args.griffin_retry_backoff]
         if case["cc"] == "griffin-ppl" and args.ppl_legacy_batch:
             command += ["--ppl-legacy-batch","1"]
         if case["insert_placement"] != "hashed-sequence":
@@ -572,6 +578,9 @@ def main() -> int:
                 raise ValueError("requested spin-both but runner did not report it")
             if case["cc"] == "precision-lock" and args.precision_lock_table in ("stream-slots", "stream-serial") and row.get("precision_lock_table") != args.precision_lock_table:
                 raise ValueError("runner did not report the requested Precision stream slots")
+            if (case["cc"] == "griffin" and case["workload"] == "ycsb-e" and args.duration
+                    and row.get("retry_backoff") != args.griffin_retry_backoff):
+                raise ValueError("runner did not report the requested Griffin retry policy")
             if fraction_scan:
                 row["trace_scan_semantics"]="uniform-width-1-to-2^57-clipped-at-2^63"
                 row["trace_range_length"]=""

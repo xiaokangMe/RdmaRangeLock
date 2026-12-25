@@ -1,5 +1,6 @@
 #include "workload/griffin_paper.h"
 #include "txn/attempt_window.h"
+#include "txn/retry_backoff.h"
 #include "concurrency_control/lock_manager/backend_lifecycle.h"
 #include "txn/workload.h"
 #include "txn/policy_workload.h"
@@ -191,6 +192,9 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
     std::vector<std::thread> threads;
     auto work=[&](std::size_t worker) {
         auto& p=parts[worker];auto& s=p.stats;auto& m=s.policy;
+        const bool pace=griffin && cfg.official_ycsb_e_stream && !paper &&
+            !cfg.griffin_ppl && !cfg.bw_rescan && cfg.retry_backoff=="adaptive";
+        detail::RetryBackoff backoff(worker,pace);
         auto* nc=cfg.txn_state_port && cfg.protocol!=PolicyProtocol::None ? native[worker].get() : nullptr;
         auto* lc=!cfg.txn_state_port && cfg.coordinator_host.empty() && cfg.protocol!=PolicyProtocol::None ? local_native[worker].get() : nullptr;
         auto begin=[&](WaitPolicy policy,std::uint64_t age,std::uint64_t budget) {
@@ -819,9 +823,12 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
                 if(outcome==TxnResult::Wounded)++m.wound_aborts;
                 if(outcome==TxnResult::Deadline)++m.deadline_aborts;
                 if(attempt+1==cfg.max_attempts)++m.retry_exhausted;
-                // Like Deneva's return to the worker after abort: let the
-                // holder/victim run before this same logical txn retries.
-                cooperative_yield();
+                // After finish(false), give Griffin's asynchronous remover
+                // a chance to catch up before publishing this request again.
+                if (pace && outcome==TxnResult::Conflict && attempt+1<cfg.max_attempts) {
+                    const auto delay=backoff.pause(attempt+1,deadline);
+                    if (delay) { ++m.retry_backoff_count; m.retry_backoff_ns+=delay; }
+                } else cooperative_yield();
                 return true;
             });
 
@@ -936,6 +943,7 @@ static RunStats run_policy_workload_impl(BTreeIndex& index,IRangeLockManager& ph
         pm.deneva_early_inserts+=m.deneva_early_inserts;pm.deneva_early_unlocks+=m.deneva_early_unlocks;
         pm.deneva_split_aborts+=m.deneva_split_aborts;pm.deneva_partial_write_aborts+=m.deneva_partial_write_aborts;
         pm.logical_started+=m.logical_started;pm.unfinished+=m.unfinished;pm.logical_failed+=m.logical_failed;
+        pm.retry_backoff_count+=m.retry_backoff_count;pm.retry_backoff_ns+=m.retry_backoff_ns;
         pm.retries+=m.retries;pm.max_retries=std::max(pm.max_retries,m.max_retries);
         pm.completed_retries+=m.completed_retries;pm.unfinished_retries+=m.unfinished_retries;
         pm.wound_aborts+=m.wound_aborts;pm.deadline_aborts+=m.deadline_aborts;pm.retry_exhausted+=m.retry_exhausted;

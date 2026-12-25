@@ -151,11 +151,17 @@ struct BTreeGriffin::Impl {
             while(!tail.compare_exchange_weak(prior,e));
         }
         Entry* conflict(const KeyRangeEnt& range,const Entry* skip=nullptr)const {
-            for(auto* e=tail.load();e;e=e->older.load())
-                // Finished predicates no longer protect a reader. Updates,
-                // including committed but unsynced keys, still fence scans.
-                if(e!=skip && (e->update || e->status.load()==Entry::Active)
-                   && e->range.overlaps(range))return e;
+            for(auto* e=tail.load();e;e=e->older.load()) {
+                if (e==skip || !e->range.overlaps(range)) continue;
+                const auto state=e->status.load();
+                if (state==Entry::Active) return e;
+                if (!e->update) continue;
+                // A rejected proposal never changed the hash. Only inspect
+                // the non-atomic cell after observing the terminal store.
+                // Keep real undo and committed replication fenced until unlink.
+                if (state==Entry::Aborted && !e->cell) continue;
+                return e;
+            }
             return nullptr;
         }
         ~List(){
@@ -286,17 +292,14 @@ struct BTreeGriffin::Impl {
                 // Leave it in Lu until its predecessor has reached the tree.
                 if(e->cell->applied+1!=e->sequence){edge=&e->older;e=edge->load();continue;}
                 if(before_sync)before_sync();
-                auto start=Clock::now();
                 const auto k=e->range.StartKey;
                 if(e->remove)ordered.erase(k);
                 else ordered.insert(k,nullptr);
                 ++e->cell->applied;
-                const auto ns=elapsed(start);
                 std::lock_guard<std::mutex> lock(stats_guard);
                 ++metrics.tree_operations;
                 ++metrics.synced_batches;
                 sync_lag.add(elapsed(e->published));
-                sync_work.add(ns);
 
             }
             auto* older=e->older.load();
@@ -320,9 +323,13 @@ struct BTreeGriffin::Impl {
                     std::this_thread::sleep_for(std::chrono::microseconds(10));
                     continue;
                 }
+                const auto start=Clock::now();
                 sweep(lu,true);
                 sweep(lp,false);
-                {std::lock_guard<std::mutex> lock(stats_guard);++metrics.sync_cycles;}
+                // One work sample per sweep, one lag sample per applied Lu.
+                {std::lock_guard<std::mutex> lock(stats_guard);
+                 ++metrics.sync_cycles;
+                 sync_work.add(elapsed(start));}
                 reclaim();
             }
         }catch(...){failed=true;}

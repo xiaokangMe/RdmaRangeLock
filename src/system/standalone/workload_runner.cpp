@@ -636,7 +636,8 @@ static int run(int argc, char** argv) {
                   << ',' << (compact_hierarchy && policy.hierarchy_padded?1:0)
                   << ',' << ((compact_hierarchy||compact_leaf)?(policy.hierarchy_latency?1:0):1)
                   << ',' << ((compact_hierarchy||compact_leaf)?(policy.hierarchy_statistics?1:0):1);
-        std::cout << ',' << ((compact_record || compact_key || compact_exact || compact_precision || compact_hierarchy || compact_leaf)?policy.retry_backoff:"not-applicable")
+        std::cout << ',' << ((compact_record || compact_key || compact_exact || compact_precision || compact_hierarchy || compact_leaf ||
+                      (griffin_lists && streamed_ycsb_e && !paper && !policy.griffin_ppl && !policy.bw_rescan))?policy.retry_backoff:"not-applicable")
                   << ',' << stats.policy.retry_backoff_count << ',' << stats.policy.retry_backoff_ns
                   << ',' << stats.policy.committed_read_only << ',' << stats.policy.committed_with_writes;
         std::cout << ',' << (official_stream ? (spin_keys ? "spin-both" : "blocking") : "n/a");

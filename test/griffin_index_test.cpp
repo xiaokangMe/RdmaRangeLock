@@ -45,10 +45,24 @@ int main(){try {
     void* value=nullptr;CHECK(tree.lookup(15,value) && value==&c);
     CHECK(rejects_unsynced(tree,KeyRangeEnt::half_open(10,20)));
     CHECK(tree.scan_range(KeyRangeEnt::half_open(20,30)).empty());
+    // Freeze the remover on key 15. Rejected writes to 25 never touched
+    // the hash, whereas an aborted write to 26 still needs physical undo.
+    BTreeGriffin::Transaction reader(&tree);
+    std::vector<KeyValue> empty;
+    reader.scan(KeyRangeEnt::point(25),empty);
+    CHECK(tree.insert(25,&a)==AbortConflict);
+    reader.finish(true);
+    const bool phantom_fence=rejects_unsynced(tree,KeyRangeEnt::point(25));
+    BTreeGriffin::Transaction undo(&tree);
+    CHECK(undo.write({26,&a,false})==RCOK);
+    undo.finish(false);
+    CHECK(rejects_unsynced(tree,KeyRangeEnt::point(26)));
     // Same key crosses committed batches; FIFO must not resurrect old keys.
     CHECK(tree.apply_batch({{15,nullptr,true},{15,&b,false},{99,nullptr,true}})==RCOK);
     gate.release.set_value();
     tree.wait_synced();
+    CHECK(!phantom_fence);
+    CHECK(!tree.lookup(25,value) && !tree.lookup(26,value));
     const auto synchronized_scan=tree.scan_range(KeyRangeEnt::half_open(10,20));
     CHECK(synchronized_scan.size()==1 && synchronized_scan.front().key==15);
     CHECK(tree.scan_range(KeyRangeEnt::to_right(15)).size()==1); // open high boundary

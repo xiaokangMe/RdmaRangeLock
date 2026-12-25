@@ -140,7 +140,7 @@ StandaloneRunOptions parse_standalone_options(int argc, char** argv) {
             measured=true;
         }
         else if (option == "--precision-lock-table") {
-            if(value!="auto" && value!="generic" && value!="compact" && value!="stream-slots")throw std::invalid_argument("precision-lock-table must be auto, generic, stream-slots or compact");
+            if(value!="auto" && value!="generic" && value!="compact" && value!="stream-slots" && value!="stream-serial")throw std::invalid_argument("precision-lock-table must be auto, generic, stream-slots, stream-serial or compact");
             policy.precision_lock_table=value;measured=true;
         }
         else if (option == "--precision-latency" || option == "--precision-statistics") {

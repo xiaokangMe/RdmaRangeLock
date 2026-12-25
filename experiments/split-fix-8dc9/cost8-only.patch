@@ -1,0 +1,33 @@
+--- a/src/concurrency_control/leaf_range_kvl/leaf_range_kvl.cpp
++++ b/src/concurrency_control/leaf_range_kvl/leaf_range_kvl.cpp
+@@ -1480,6 +1480,7 @@
+     struct SplitPath {
+         Page* page;
+         SplitPath* child;
++        std::uint64_t leaf_version = 0;
+     };
+     struct LockedParent {
+         Hold& latch;
+@@ -1528,6 +1529,11 @@
+         // Match ordinary inserts: latch top-down, then try the intent
+         // word without waiting. Avoid monopolizing X while queued for a latch.
+         Hold latch(page, true);
++        // A concurrent split can move the upper fence above our locked
++        // suffix and refill this same leaf. Local child slots and occupancy
++        // then look valid even though entry now belongs to the right.
++        if (!internal && page->version.load(std::memory_order_relaxed) != path->leaf_version)
++            return Status::Conflict;
+         if (range_mode() && !above && write_path(tx,parent_of(page)) != Status::Ok)
+             return Status::Conflict;
+         SplitX x(*this);
+@@ -1594,8 +1600,9 @@
+             split_root(tx, probe);
+             return Status::Ok;
+         }
++        const auto version = leaf->version.load(std::memory_order_relaxed);
+         probe.release();
+-        SplitPath bottom{leaf, nullptr};
++        SplitPath bottom{leaf, nullptr, version};
+         return plan_split(tx, parent, &bottom, entry);
+     }
+ 

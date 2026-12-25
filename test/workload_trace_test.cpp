@@ -202,6 +202,40 @@ int main(){
     }
     if(!fail(wide && truncated,"missing wide or truncated scans"))return 1;
   }
+  // Keep all successful keys, including preload, in an independent set.
+  // A repeating Zipf anchor must not imply a repeating physical insert.
+  for(double ratio : {.05,.10,.30,.50}) {
+    auto c=e;
+    c.key_count=100000;c.seed=8;c.range_length=100;c.zipf_theta=1.5;
+    c.request_distribution="zipfian";c.transaction_count=10000;
+    c.insert_placement=InsertPlacement::HotUnique;
+    c.insert_proportion=ratio;c.scan_proportion=1-ratio;
+    OfficialYcsbEStream stream(c,8,false,true);
+    std::set<idx_key_t> keys, anchors;
+    for(idx_key_t i=0;i<c.key_count;++i)keys.insert(ycsb_string_order_key(i));
+    if(!fail(keys.size()==c.key_count,"preload collision"))return 1;
+    std::array<std::vector<std::pair<idx_key_t,idx_key_t>>,8> inserts;
+    std::vector<std::thread> workers;
+    for(unsigned w=0;w<8;++w)workers.emplace_back([&,w] {
+      TransactionTrace tx;
+      for(unsigned i=0;i<12500;++i){
+        if(!stream.next(w,tx,std::chrono::steady_clock::time_point::max()))std::abort();
+        const auto& op=tx.operations.at(0);
+        if(op.kind==OperationKind::Insert)inserts[w].emplace_back(tx.insert_anchor,op.key);
+        stream.complete(w,tx,true);
+      }
+    });
+    for(auto& w:workers)w.join();
+    for(const auto& batch:inserts)for(auto [anchor,key]:batch){
+      anchors.insert(anchor);
+      if(!fail(key>anchor && key-anchor<=(idx_key_t{1}<<32) && keys.insert(key).second,
+               "concurrent hot-unique collision or displacement"))return 1;
+    }
+    auto n=keys.size()-c.key_count;
+    if(!fail(n>anchors.size(),"expected repeated Zipf anchors"))return 1;
+    std::cout<<"hot-unique ratio="<<ratio<<" requests=100000 anchors="<<anchors.size()
+             <<" unique_inserts="<<n<<std::endl;
+  }
   // Range and count scans must consume the same committed draws.
   for(double theta:{0.,0.9,1.,1.5}){
     auto c=e;c.key_count=8192;c.scan_proportion=.75;c.zipf_theta=theta;

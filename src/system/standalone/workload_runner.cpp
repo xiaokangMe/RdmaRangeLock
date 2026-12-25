@@ -211,7 +211,8 @@ static int run(int argc, char** argv) {
         rejected.writer_writer-=before_reject.writer_writer;
         return result;
     };
-    const bool precision_slots = policy.precision_lock_table=="stream-slots";
+    const bool serial_precision = policy.precision_lock_table=="stream-serial";
+    const bool precision_slots = serial_precision || policy.precision_lock_table=="stream-slots";
     if (precision_slots && (!streamed_ycsb_e || !record_contexts || index_name!="v2" ||
         policy.shared_local_state || policy.txn_state_port || !policy.coordinator_host.empty() ||
         policy.wait_policy!=WaitPolicy::NoWait || policy.use_coroutines || policy.coroutines!=1))
@@ -388,7 +389,7 @@ static int run(int argc, char** argv) {
             rdma_failure=locks.last_failure(); rdma_failure_shard=locks.last_failure_shard();
         } else {
             if (precision_slots) {
-                StreamKeyLocks locks(record_contexts, LockKind::PrecisionPredicate, 1);
+                StreamKeyLocks locks(record_contexts, LockKind::PrecisionPredicate, 1, true, serial_precision);
                 stats=execute_slots(locks);
                 if (locks.get_lock_count()) ++stats.lock_release_failures;
             } else if (stream_slots) {
@@ -603,7 +604,7 @@ static int run(int argc, char** argv) {
                   << ',' << (citron_run?extra.citron_wait_us:0) << ',' << (citron_native?"local-bakery-u63-exclusive-S-as-X":citron_stream?"local-stream-u63-exclusive-S-as-X":citron_run?"exclusive-range-S-as-X":"none")
                   << ',' << (index_name=="rolex"?extra.rolex_epsilon:0) << ',' << (index_name=="rolex"?extra.rolex_segment_keys:0)
                   << ',' << (index_name=="rolex"?extra.rolex_arena_leaves:0) << ',' << (index_name=="rolex"?extra.rolex_hugepages:0);
-        std::cout << ',' << (cc=="precision-lock"?(precision_slots?"stream-slots":compact_precision?"compact":"generic"):"not-applicable")
+        std::cout << ',' << (cc=="precision-lock"?(precision_slots?policy.precision_lock_table:compact_precision?"compact":"generic"):"not-applicable")
                   << ',' << stats.policy.precision_lock_bytes << ',' << stats.policy.precision_plan_bytes
                   << ',' << stats.policy.precision_state_bytes << ',' << stats.policy.precision_held_bytes
                   << ',' << (policy.precision_latency?1:0) << ',' << (policy.precision_statistics?1:0);

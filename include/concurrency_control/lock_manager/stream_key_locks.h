@@ -36,6 +36,8 @@ private:
     const std::size_t count_;
     const LockKind kind_;
     const bool filter_;
+    const bool serialize_precision_;
+    std::mutex admission_;
     std::unique_ptr<Slot[]> slots_;
 
     RC publish(txnid_t id, LockMode mode, const KeyRangeEnt* ranges,
@@ -60,6 +62,12 @@ private:
         for (std::size_t i = 0; i < n; ++i)
             if (!ranges[i].valid()) return ERROR;
 
+        // Experimental Precision admission. Finish grant or withdrawal
+        // before a peer publishes, so two incompatible proposals cannot
+        // reject each other. No index access or transaction wait under
+        // this mutex. Unlock still takes only the slot guard.
+        std::unique_lock<std::mutex> admission(admission_, std::defer_lock);
+        if (serialize_precision_) admission.lock();
         auto& mine = slots_[id % count_];
         const auto next = scan ? Scan : Insert;
         const auto prior = mine.state.load();
@@ -150,8 +158,12 @@ private:
     }
 
 public:
-    StreamKeyLocks(std::size_t contexts, LockKind kind, std::size_t reserve, bool filter=true)
-        : count_(contexts), kind_(kind), filter_(filter), slots_(new Slot[contexts]) {
+    StreamKeyLocks(std::size_t contexts, LockKind kind, std::size_t reserve, bool filter=true,
+                   bool serialize_precision=false)
+        : count_(contexts), kind_(kind), filter_(filter),
+          serialize_precision_(serialize_precision), slots_(new Slot[contexts]) {
+        if (serialize_precision && kind != LockKind::PrecisionPredicate)
+            throw std::invalid_argument("serialized admission requires Precision");
         if (!contexts || (kind != LockKind::PrecisionPredicate && kind != LockKind::NextKey && kind != LockKind::LometKeyRange && kind != LockKind::GraefeKeyRange))
             throw std::invalid_argument("invalid stream key lock geometry");
         for (std::size_t i = 0; i < count_; ++i)

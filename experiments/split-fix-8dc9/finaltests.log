@@ -1,0 +1,138 @@
+[  5%] Built target rrl_leaf_range_kvl
+[  5%] Built target rrl_runtime
+[ 10%] Built target rrl_index
+[ 15%] Built target rrl_index_latch
+[ 21%] Built target rrl_index_blink
+[ 31%] Built target rrl_workload
+[ 36%] Built target rrl_storage
+[ 42%] Built target rrl_rdma
+[ 47%] Built target rrl_index_griffin
+[ 63%] Built target rrl_lock
+[ 68%] Built target rrl_index_rdma
+[ 84%] Built target rrl_citron
+[ 94%] Built target rrl_txn
+Consolidate compiler generated dependencies of target rrl_local_phantom_test
+[ 94%] Building CXX object CMakeFiles/rrl_local_phantom_test.dir/test/local_phantom_test.cpp.o
+[100%] Linking CXX executable rrl_local_phantom_test
+[100%] Built target rrl_local_phantom_test
+Internal ctest changing into directory: /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9
+UpdateCTestConfiguration  from :/home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/DartConfiguration.tcl
+UpdateCTestConfiguration  from :/home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/DartConfiguration.tcl
+Test project /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 11
+    Start 11: rrl_workload_trace_test
+
+11: Test command: /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/rrl_workload_trace_test
+11: Test timeout computed to be: 10000000
+11: workload trace: OK
+1/5 Test #11: rrl_workload_trace_test ..........   Passed    0.37 sec
+test 79
+    Start 79: rrl_leaf_range_kvl_test
+
+79: Test command: /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/rrl_leaf_range_kvl_test
+79: Test timeout computed to be: 120
+79: leaf-range KVL tests OK
+2/5 Test #79: rrl_leaf_range_kvl_test ..........   Passed    0.94 sec
+test 80
+    Start 80: rrl_deneva_phantom_test
+
+80: Test command: /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/rrl_deneva_phantom_test
+80: Test timeout computed to be: 120
+80: LatchOnly detected phantoms=2
+80: AdaptiveGap scan+cursor blocked=332 repeat_equal=332 retry_visible=332
+80: Single scan+cursor blocked=332 repeat_equal=332 retry_visible=332
+80: Double scan+cursor blocked=332 repeat_equal=332 retry_visible=332
+80: Middle scan+cursor blocked=332 repeat_equal=332 retry_visible=332
+80: Adaptive scan+cursor blocked=332 repeat_equal=332 retry_visible=332
+80: order=128 root split and cursor EOF passed
+80: order=128 equal=79355 committed_inserts=48830 undo=12206 initial_conflicts=19609 repeat_conflicts=0 splits=529 internal=4 parentS=76375 leafS=390 gapReads=33646
+80: order=8 equal=79414 committed_inserts=52795 undo=13224 initial_conflicts=14567 repeat_conflicts=0 splits=9572 internal=1624 parentS=854979 leafS=6807 gapReads=14378
+3/5 Test #80: rrl_deneva_phantom_test ..........   Passed    1.45 sec
+test 82
+    Start 82: rrl_local_phantom_test
+
+82: Test command: /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/rrl_local_phantom_test
+82: Test timeout computed to be: 120
+82: publication kind=2 serial=0 both=0 neither=212 errors=0
+82: publication kind=13 serial=0 both=0 neither=133 errors=0
+82: publication kind=14 serial=0 both=0 neither=21 errors=0
+82: publication kind=9 serial=0 both=0 neither=68 errors=0
+82: publication kind=9 serial=1 both=0 neither=0 errors=0
+82: PASS slot publication
+82: PASS KRL
+82: PASS Prior-Key
+82: PASS KVL
+82: PASS Graefe mixed scan
+82: PASS wide composite intervals
+82: PASS KVL revalidation
+82: PASS Precision
+82: PASS Single
+82: PASS Double
+82: PASS Single split
+82: PASS Double split
+82: PASS Griffin
+82: PASS Griffin-PPL
+82: PASS Middle
+82: paired scans/inserts=14185 covered=14185
+82: legacy=0 stream scans=284752 same_draw_anchor_in_scan=284752 inserts=15248 outside_gap=0 first_insert_outside=0
+82: paired scans/inserts=14185 covered=2
+82: legacy=1 stream scans=284752 same_draw_anchor_in_scan=40 inserts=15248 outside_gap=1833 first_insert_outside=10574
+82: PASS aligned stream
+82: PPL legacy=0 one worker insert->scan rejected=0 after drain=1
+82: PPL legacy=0 one worker scan->insert rejected=0 after drain=1
+82: PPL legacy=1 one worker insert->scan rejected=1000 after drain=1
+82: PPL legacy=1 one worker scan->insert rejected=1000 after drain=1
+82: PASS PPL progress
+82: Citron bakery=0 queued=0 abort=12 grants=12
+82: PASS Citron No-Wait
+82: Citron bakery=1 queued=1 abort=0 grants=24
+82: PASS Citron Bakery
+82: PASS instant IX
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+82: same_gap_22_27_blocked=1 inside=21696 missed=0 outside=44196 conservative=5372 diff_vs_kvl=2516
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=0 diff_vs_kvl=7888
+82: PASS conflict grid
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+82: same_gap_22_27_blocked=1 inside=21696 missed=0 outside=44196 conservative=5372 diff_vs_kvl=2516
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=0 diff_vs_kvl=7888
+82: PASS conflict grid
+82: PASS instant IX
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+82: same_gap_22_27_blocked=1 inside=21696 missed=0 outside=44196 conservative=5372 diff_vs_kvl=2516
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=0 diff_vs_kvl=7888
+82: PASS conflict grid
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+82: same_gap_22_27_blocked=1 inside=21696 missed=0 outside=44196 conservative=5372 diff_vs_kvl=2516
+82: same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=0 diff_vs_kvl=7888
+82: PASS conflict grid
+4/5 Test #82: rrl_local_phantom_test ...........   Passed    6.15 sec
+test 84
+    Start 84: rrl_deneva_split_race_test
+
+84: Test command: /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/rrl_deneva_split_race_test
+84: Test timeout computed to be: 20
+84: mode=0 conflict=1 valid=1
+84: mode=2 conflict=1 valid=1
+84: mode=1 conflict=1 valid=1
+5/5 Test #84: rrl_deneva_split_race_test .......   Passed    0.22 sec
+
+The following tests passed:
+	rrl_workload_trace_test
+	rrl_leaf_range_kvl_test
+	rrl_deneva_phantom_test
+	rrl_local_phantom_test
+	rrl_deneva_split_race_test
+
+100% tests passed, 0 tests failed out of 5
+
+Total Test time (real) =   9.14 sec

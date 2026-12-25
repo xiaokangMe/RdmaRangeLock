@@ -215,8 +215,8 @@ void load_config(const std::string& path, WorkloadConfig& config,
             else {policy.hierarchy_padded=value.text=="1";policy.hierarchy_padded_explicit=true;}
             measured=true;
         } else if (key == "precision_lock_table") {
-            if(value.kind!=ConfigScalar::String || (value.text!="auto" && value.text!="generic" && value.text!="compact" && value.text!="stream-slots"))
-                throw std::invalid_argument("precision_lock_table must be auto, generic, stream-slots or compact");
+            if(value.kind!=ConfigScalar::String || (value.text!="auto" && value.text!="generic" && value.text!="compact" && value.text!="stream-slots" && value.text!="stream-serial"))
+                throw std::invalid_argument("precision_lock_table must be auto, generic, stream-slots, stream-serial or compact");
             policy.precision_lock_table=value.text;measured=true;
         } else if (key == "precision_latency" || key == "precision_statistics") {
             if(value.kind!=ConfigScalar::Number || (value.text!="0" && value.text!="1"))throw std::invalid_argument(key+" must be 0 or 1");

@@ -1289,6 +1289,7 @@ struct Index::Impl {
     struct SplitPath {
         Page* page;
         SplitPath* child;
+        std::uint64_t leaf_version = 0;
     };
     struct LockedParent {
         Hold& latch;
@@ -1335,6 +1336,11 @@ struct Index::Impl {
         // Match ordinary inserts: latch top-down, then try the intent
         // word without waiting. Avoid monopolizing X while queued for a latch.
         Hold latch(page, true);
+        // A concurrent split can move the upper fence above our locked
+        // suffix and refill this same leaf. Local child slots and occupancy
+        // then look valid even though entry now belongs to the right.
+        if (!internal && page->version.load(std::memory_order_relaxed) != path->leaf_version)
+            return Status::Conflict;
         SplitX x(*this);
         if (x.take(tx, page, internal, internal && !path->child->child) != Status::Ok)
             return Status::Conflict;
@@ -1399,8 +1405,13 @@ struct Index::Impl {
             split_root(tx, probe);
             return Status::Ok;
         }
+        const auto version = leaf->version.load(std::memory_order_relaxed);
         probe.release();
-        SplitPath bottom{leaf, nullptr};
+        SplitPath bottom{leaf, nullptr, version};
+#ifdef RRL_SPLIT_RACE_TEST
+        extern void pause_split_probe(idx_key_t);
+        pause_split_probe(entry.key);
+#endif
         return plan_split(tx, parent, &bottom, entry);
     }
 

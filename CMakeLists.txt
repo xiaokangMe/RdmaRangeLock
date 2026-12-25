@@ -616,3 +616,12 @@ set_tests_properties(rrl_local_phantom_test PROPERTIES TIMEOUT 120)
 add_test(NAME rrl_eleven_window_test
     COMMAND python3 ${CMAKE_SOURCE_DIR}/test/eleven_window_test.py $<TARGET_FILE:rrl_workload_runner>)
 set_tests_properties(rrl_eleven_window_test PROPERTIES TIMEOUT 120)
+
+# Compile the interleaving hook only in this dedicated regression binary.
+add_executable(rrl_deneva_split_race_test test/deneva_split_race_test.cpp
+    src/concurrency_control/leaf_range_kvl/leaf_range_kvl.cpp)
+target_include_directories(rrl_deneva_split_race_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(rrl_deneva_split_race_test PRIVATE RRL_SPLIT_RACE_TEST)
+target_link_libraries(rrl_deneva_split_race_test PRIVATE pthread)
+add_test(NAME rrl_deneva_split_race_test COMMAND rrl_deneva_split_race_test)
+set_tests_properties(rrl_deneva_split_race_test PROPERTIES TIMEOUT 20)

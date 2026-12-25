@@ -418,12 +418,74 @@ static void instant_probe(bool filter,idx_key_t key){
           !slots.get_lock_count(),"cleanup");
 }
 
+// Synchronize two clients before publication and keep successful requests
+// live until both decisions are recorded. This isolates admission from index
+// validation, instant unlocks, retries and the scheduling of transaction end.
+static void publication_race(LockKind kind, bool serial = false) {
+    StreamKeyLocks locks(2, kind, 2, true, serial);
+    auto range = KeyRangeEnt::half_open(21,29);
+    auto point = KeyRangeEnt::point(25);
+    auto reader = LockMode::S, writer = LockMode::X;
+    auto write_kind = kind;
+    if (kind == LockKind::PrecisionPredicate) {
+        write_kind = LockKind::PrecisionWrite;
+    } else if (kind == LockKind::NextKey) {
+        range = point = KeyRangeEnt::point(30);
+        range.has_name = point.has_name = true;
+        range.name_key = point.name_key = 30;
+        writer = LockMode::IX;
+    } else if (kind == LockKind::LometKeyRange) {
+        range = point = detail::lomet_krl(true,20,30);
+        reader = LockMode::LometS_N;
+        writer = LockMode::LometIIn_N;
+    } else {
+        range = point = KeyRangeEnt::open(20,30);
+        reader = LockMode::GraefeNS;
+        writer = LockMode::GraefeNX;
+    }
+    constexpr int rounds = 10000;
+    std::atomic<int> start{0}, decided{0}, release{0}, done{0};
+    RC result = ERROR;
+    std::thread peer([&] {
+        for (int i=1; i<=rounds; ++i) {
+            while (start != i) std::this_thread::yield();
+            result = locks.lock(3,writer,point,write_kind,nullptr);
+            decided = i;
+            while (release != i) std::this_thread::yield();
+            if (locks.unlock_all(3)!=RCOK) std::abort();
+            done = i;
+        }
+    });
+    unsigned both=0, neither=0, errors=0;
+    for (int i=1; i<=rounds; ++i) {
+        start = i;
+        auto rc = locks.lock(2,reader,range,kind,nullptr);
+        while (decided != i) std::this_thread::yield();
+        both += rc==RCOK && result==RCOK;
+        neither += rc==AbortConflict && result==AbortConflict;
+        errors += (rc!=RCOK && rc!=AbortConflict) || (result!=RCOK && result!=AbortConflict);
+        release = i;
+        errors += locks.unlock_all(2)!=RCOK;
+        while (done != i) std::this_thread::yield();
+    }
+    peer.join();
+    std::cout<<"publication kind="<<int(kind)<<" serial="<<serial<<" both="<<both
+             <<" neither="<<neither<<" errors="<<errors<<std::endl;
+    check(!both && !errors && !locks.get_lock_count(),"incompatible grants or cleanup");
+    if (serial) check(!neither,"serialized pair made no progress");
+}
+
 int main(){
     int failed=0;
     auto run=[&](const char* name,auto f){
         try{f();std::cout<<"PASS "<<name<<std::endl;}
         catch(const std::exception& e){++failed;std::cerr<<"FAIL "<<name<<" "<<e.what()<<std::endl;}
     };
+    run("slot publication",[]{
+        for (auto kind : {LockKind::NextKey, LockKind::LometKeyRange, LockKind::GraefeKeyRange,
+                          LockKind::PrecisionPredicate}) publication_race(kind);
+        publication_race(LockKind::PrecisionPredicate,true);
+    });
     run("KRL",[]{for(auto c:cases)slots(PolicyProtocol::LometKrl,LockKind::LometKeyRange,c);});
     run("Prior-Key",[]{for(auto c:cases)slots(PolicyProtocol::GraefeModes,LockKind::GraefeKeyRange,c);});
     run("KVL",[]{for(auto c:cases)slots(PolicyProtocol::AriesKvl,LockKind::NextKey,c);});

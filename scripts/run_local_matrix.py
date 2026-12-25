@@ -348,7 +348,7 @@ def main() -> int:
     parser.add_argument("--key-lock-table", choices=("auto", "generic", "compact"),
                         default=defaults.get("key_lock_table", "auto"),
                         help="physical key-range lock table; generic keeps next-key/Lomet/Graefe comparable")
-    parser.add_argument("--precision-lock-table", choices=("auto", "generic", "compact", "stream-slots"),
+    parser.add_argument("--precision-lock-table", choices=("auto", "generic", "compact", "stream-slots", "stream-serial"),
                         default=defaults.get("precision_lock_table", "generic"),
                         help="precision-lock table layout; generic keeps it comparable with the other protocols")
     parser.add_argument("--scan-proportions", nargs="+",
@@ -570,7 +570,7 @@ def main() -> int:
                 row.update(verbs_metrics(completed.stderr, threads, args.warmup, row))
             if defaults.get("spin_keys") and row.get("stream_keys_wait") != "spin-both":
                 raise ValueError("requested spin-both but runner did not report it")
-            if case["cc"] == "precision-lock" and args.precision_lock_table == "stream-slots" and row.get("precision_lock_table") != "stream-slots":
+            if case["cc"] == "precision-lock" and args.precision_lock_table in ("stream-slots", "stream-serial") and row.get("precision_lock_table") != args.precision_lock_table:
                 raise ValueError("runner did not report the requested Precision stream slots")
             if fraction_scan:
                 row["trace_scan_semantics"]="uniform-width-1-to-2^57-clipped-at-2^63"

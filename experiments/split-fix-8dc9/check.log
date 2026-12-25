@@ -1,0 +1,36 @@
+RdmaRangeLock before
+validate: page 18 leaf=1 why=bounds
+validate: page 18 leaf=1 why=bounds
+validate: page 18 leaf=1 why=bounds
+mode=0 conflict=0 valid=0
+mode=2 conflict=0 valid=0
+mode=1 conflict=0 valid=0
+RdmaRangeLock after
+mode=0 conflict=1 valid=1
+mode=2 conflict=1 valid=1
+mode=1 conflict=1 valid=1
+rrl-cost8-pWkdJV before
+validate: page 18 leaf=1 why=bounds
+validate: page 18 leaf=1 why=bounds
+validate: page 18 leaf=1 why=bounds
+mode=0 conflict=0 valid=0
+mode=2 conflict=0 valid=0
+mode=1 conflict=0 valid=0
+rrl-cost8-pWkdJV after
+mode=0 conflict=1 valid=1
+mode=2 conflict=1 valid=1
+mode=1 conflict=1 valid=1
+Internal ctest changing into directory: /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9
+Test project /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9
+    Start 79: rrl_leaf_range_kvl_test
+1/4 Test #79: rrl_leaf_range_kvl_test ..........   Passed    1.19 sec
+    Start 80: rrl_deneva_phantom_test
+2/4 Test #80: rrl_deneva_phantom_test ..........   Passed    1.71 sec
+    Start 82: rrl_local_phantom_test
+3/4 Test #82: rrl_local_phantom_test ...........   Passed    6.20 sec
+    Start 84: rrl_deneva_split_race_test
+4/4 Test #84: rrl_deneva_split_race_test .......   Passed    0.22 sec
+
+100% tests passed, 0 tests failed out of 4
+
+Total Test time (real) =   9.32 sec

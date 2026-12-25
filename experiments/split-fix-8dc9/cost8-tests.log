@@ -1,0 +1,111 @@
+Start testing: Dec 25 07:51 UTC
+----------------------------------------------------------
+79/83 Testing: rrl_leaf_range_kvl_test
+79/83 Test: rrl_leaf_range_kvl_test
+Command: "/tmp/rrl-cost8-pWkdJV/b/rrl_leaf_range_kvl_test"
+Directory: /tmp/rrl-cost8-pWkdJV/b
+"rrl_leaf_range_kvl_test" start time: Dec 25 07:51 UTC
+Output:
+----------------------------------------------------------
+leaf-range KVL tests OK
+<end of output>
+Test time =   0.91 sec
+----------------------------------------------------------
+Test Passed.
+"rrl_leaf_range_kvl_test" end time: Dec 25 07:51 UTC
+"rrl_leaf_range_kvl_test" time elapsed: 00:00:00
+----------------------------------------------------------
+
+80/83 Testing: rrl_deneva_phantom_test
+80/83 Test: rrl_deneva_phantom_test
+Command: "/tmp/rrl-cost8-pWkdJV/b/rrl_deneva_phantom_test"
+Directory: /tmp/rrl-cost8-pWkdJV/b
+"rrl_deneva_phantom_test" start time: Dec 25 07:51 UTC
+Output:
+----------------------------------------------------------
+LatchOnly detected phantoms=2
+AdaptiveGap scan+cursor blocked=332 repeat_equal=332 retry_visible=332
+Single scan+cursor blocked=332 repeat_equal=332 retry_visible=332
+Double scan+cursor blocked=332 repeat_equal=332 retry_visible=332
+Middle scan+cursor blocked=332 repeat_equal=332 retry_visible=332
+Adaptive scan+cursor blocked=336 repeat_equal=336 retry_visible=336
+order=128 root split and cursor EOF passed
+global root, mixed, leaf and forced covers passed
+order=128 equal=79903 committed_inserts=49019 undo=12226 initial_conflicts=18852 repeat_conflicts=0 splits=532 internal=6 parentS=78031 leafS=15 gapReads=20573
+order=8 equal=79602 committed_inserts=52727 undo=13102 initial_conflicts=14569 repeat_conflicts=0 splits=9543 internal=1624 parentS=889021 leafS=3463 gapReads=11174
+global adaptive concurrency
+order=8 equal=79654 committed_inserts=63022 undo=15738 initial_conflicts=1586 repeat_conflicts=0 splits=7396 internal=1242 parentS=61666 leafS=19482 gapReads=0
+<end of output>
+Test time =   2.82 sec
+----------------------------------------------------------
+Test Passed.
+"rrl_deneva_phantom_test" end time: Dec 25 07:51 UTC
+"rrl_deneva_phantom_test" time elapsed: 00:00:02
+----------------------------------------------------------
+
+82/83 Testing: rrl_local_phantom_test
+82/83 Test: rrl_local_phantom_test
+Command: "/tmp/rrl-cost8-pWkdJV/b/rrl_local_phantom_test"
+Directory: /tmp/rrl-cost8-pWkdJV/b
+"rrl_local_phantom_test" start time: Dec 25 07:51 UTC
+Output:
+----------------------------------------------------------
+PASS KRL
+PASS Prior-Key
+PASS KVL
+PASS Graefe mixed scan
+PASS wide composite intervals
+PASS KVL revalidation
+PASS Precision
+PASS Single
+PASS Double
+PASS Single split
+PASS Double split
+PASS Griffin
+PASS Griffin-PPL
+PASS Middle
+paired scans/inserts=14185 covered=14185
+legacy=0 stream scans=284752 same_draw_anchor_in_scan=284752 inserts=15248 outside_gap=0 first_insert_outside=0
+paired scans/inserts=14185 covered=2
+legacy=1 stream scans=284752 same_draw_anchor_in_scan=40 inserts=15248 outside_gap=1833 first_insert_outside=10574
+PASS aligned stream
+PPL legacy=0 one worker insert->scan rejected=0 after drain=1
+PPL legacy=0 one worker scan->insert rejected=0 after drain=1
+PPL legacy=1 one worker insert->scan rejected=1000 after drain=1
+PPL legacy=1 one worker scan->insert rejected=1000 after drain=1
+PASS PPL progress
+Citron bakery=0 queued=0 abort=12 grants=12
+PASS Citron No-Wait
+Citron bakery=1 queued=1 abort=0 grants=24
+PASS Citron Bakery
+PASS instant IX
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+same_gap_22_27_blocked=1 inside=21696 missed=0 outside=44196 conservative=5372 diff_vs_kvl=2516
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=0 diff_vs_kvl=7888
+PASS conflict grid
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+same_gap_22_27_blocked=1 inside=21696 missed=0 outside=44196 conservative=5372 diff_vs_kvl=2516
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=0 diff_vs_kvl=7888
+PASS conflict grid
+PASS instant IX
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+same_gap_22_27_blocked=1 inside=21696 missed=0 outside=44196 conservative=5372 diff_vs_kvl=2516
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=0 diff_vs_kvl=7888
+PASS conflict grid
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=7888 diff_vs_kvl=0
+same_gap_22_27_blocked=1 inside=21696 missed=0 outside=44196 conservative=5372 diff_vs_kvl=2516
+same_gap_22_27_blocked=0 inside=21696 missed=0 outside=44196 conservative=0 diff_vs_kvl=7888
+PASS conflict grid
+<end of output>
+Test time =   5.97 sec
+----------------------------------------------------------
+Test Passed.
+"rrl_local_phantom_test" end time: Dec 25 07:52 UTC
+"rrl_local_phantom_test" time elapsed: 00:00:05
+----------------------------------------------------------
+
+End testing: Dec 25 07:52 UTC

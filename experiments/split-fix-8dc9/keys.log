@@ -1,0 +1,44 @@
+[  5%] Built target rrl_index_latch
+[  5%] Built target rrl_runtime
+[ 11%] Built target rrl_index
+[ 16%] Built target rrl_index_griffin
+[ 22%] Built target rrl_index_blink
+[ 33%] Built target rrl_workload
+[ 38%] Built target rrl_storage
+[ 44%] Built target rrl_rdma
+[ 50%] Built target rrl_index_rdma
+[ 66%] Built target rrl_lock
+[ 83%] Built target rrl_citron
+[ 94%] Built target rrl_txn
+Consolidate compiler generated dependencies of target rrl_workload_trace_test
+[ 94%] Building CXX object CMakeFiles/rrl_workload_trace_test.dir/test/workload_trace_test.cpp.o
+[100%] Linking CXX executable rrl_workload_trace_test
+[100%] Built target rrl_workload_trace_test
+Internal ctest changing into directory: /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9
+UpdateCTestConfiguration  from :/home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/DartConfiguration.tcl
+UpdateCTestConfiguration  from :/home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/DartConfiguration.tcl
+Test project /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 11
+    Start 11: rrl_workload_trace_test
+
+11: Test command: /home/dell/RDMARange/RdmaRangeLock/build-split-8dc9/rrl_workload_trace_test
+11: Test timeout computed to be: 10000000
+11: hot-unique ratio=0.05 requests=100000 anchors=359 unique_inserts=4997
+11: hot-unique ratio=0.1 requests=100000 anchors=609 unique_inserts=10097
+11: hot-unique ratio=0.3 requests=100000 anchors=1274 unique_inserts=30274
+11: hot-unique ratio=0.5 requests=100000 anchors=1786 unique_inserts=50301
+11: workload trace: OK
+1/1 Test #11: rrl_workload_trace_test ..........   Passed    1.11 sec
+
+The following tests passed:
+	rrl_workload_trace_test
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =   1.11 sec

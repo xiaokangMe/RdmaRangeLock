@@ -1,0 +1,18 @@
+/home/dell/RDMARange/RdmaRangeLock/build-split-8dc9
+mode=0 same_key=0 records=4096 scan42=1 leaf_splits=1007 internal=197
+mode=0 same_key=1 records=4096 scan42=4096 leaf_splits=901 internal=212
+mode=1 same_key=0 records=4096 scan42=1 leaf_splits=946 internal=199
+mode=1 same_key=1 records=4096 scan42=4096 leaf_splits=865 internal=211
+mode=2 same_key=0 records=4096 scan42=1 leaf_splits=975 internal=200
+mode=2 same_key=1 records=4096 scan42=4096 leaf_splits=913 internal=207
+mode=3 same_key=0 records=4096 scan42=1 leaf_splits=1006 internal=193
+mode=3 same_key=1 records=4096 scan42=4096 leaf_splits=922 internal=208
+/tmp/rrl-cost8-pWkdJV/b
+mode=0 same_key=0 records=4096 scan42=1 leaf_splits=889 internal=216
+mode=0 same_key=1 records=4096 scan42=4096 leaf_splits=1009 internal=199
+mode=1 same_key=0 records=4096 scan42=1 leaf_splits=968 internal=211
+mode=1 same_key=1 records=4096 scan42=4096 leaf_splits=922 internal=216
+mode=2 same_key=0 records=4096 scan42=1 leaf_splits=947 internal=199
+mode=2 same_key=1 records=4096 scan42=4096 leaf_splits=875 internal=205
+mode=3 same_key=0 records=4096 scan42=1 leaf_splits=711 internal=162
+mode=3 same_key=1 records=4096 scan42=4096 leaf_splits=0 internal=0

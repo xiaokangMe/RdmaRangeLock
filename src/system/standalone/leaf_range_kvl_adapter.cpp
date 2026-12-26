@@ -1,3 +1,6 @@
+#include <charconv>
+#include <cstdlib>
+#include "common/latency_histogram.h"
 #include "txn/attempt_window.h"
 #include "txn/window_metrics.h"
 #include "concurrency_control/leaf_range_kvl/leaf_range_kvl.h"
@@ -66,6 +69,7 @@ Trace convert_trace(const rrl::WorkloadTrace& source) {
 
 struct alignas(64) Stats {
     rrl::WindowMetrics window;
+    rrl::LatencyHistogram attempt, logical, scan, insert;
     std::uint64_t commits = 0, late_commits = 0, attempts = 0;
     std::uint64_t aborted = 0, late_aborts = 0;
     std::uint64_t conflicts = 0, exhausted = 0, unfinished = 0, errors = 0;
@@ -75,6 +79,10 @@ struct alignas(64) Stats {
     Stats& operator+=(const Stats& x) {
 #define SUM(f) f += x.f
         window+=x.window;
+        attempt.merge(x.attempt);
+        logical.merge(x.logical);
+        scan.merge(x.scan);
+        insert.merge(x.insert);
         SUM(commits); SUM(late_commits); SUM(attempts); SUM(conflicts); SUM(exhausted);
         SUM(aborted); SUM(late_aborts);
         SUM(unfinished); SUM(errors); SUM(wound_aborts);
@@ -125,9 +133,12 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                         rid.fetch_add(ops.size(), std::memory_order_relaxed);
                     bool done = false, committed = false;
                     unsigned attempts = 0;
+                    // Exclude generation and trace conversion. Include every abort,
+                    // retry and yield through the successful in-window commit.
+                    const auto logical_start = Clock::now();
                     rrl::AttemptWindow{deadline,c.max_attempts}.run([&](std::uint64_t, Clock::time_point started) {
                         ++attempts;
-                        auto tx = index.begin(request ? request->txn_id : ages[pos]);
+                        auto tx = index.begin(request ? request->txn_id : ages[pos], attempts > 1);
                         ++s.attempts;
                         Status status = Status::Ok;
                         bool expired = false;
@@ -180,6 +191,12 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                             const auto ended=Clock::now();
                             if (ended < deadline) {
                                 ++s.commits;
+                                const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    ended - logical_start).count();
+                                s.logical.add(elapsed);
+                                s.attempt.add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    ended - started).count());
+                                if (ops.size() == 1) (inserts ? s.insert : s.scan).add(elapsed);
                                 if(request)s.window.finish(*request,c.placement,true,false,rows,ended-started);
                                 s.scans += scans;
                                 s.inserts += inserts;
@@ -199,7 +216,7 @@ Stats run(Index& index, const Trace& trace, const Config& c, double seconds,
                             ++s.aborted;
                             if(request)s.window.finish(*request,c.placement,false,attempts==c.max_attempts,0,ended-started);
                             if (status==Status::Conflict && !expired)
-                                index.observe_failure(std::chrono::duration_cast<std::chrono::nanoseconds>(ended-started).count());
+                                index.observe_failure(std::chrono::duration_cast<std::chrono::nanoseconds>(ended-started).count(), tx.get());
                         } else ++s.late_aborts;
                         if (status == Status::Conflict) ++s.conflicts;
                         else if (status != Status::Ok) {
@@ -262,7 +279,17 @@ void stats_json(const Stats& s) {
               << ",\"hot_inserts\":" << s.window.hot_inserts
               << ",\"hot_fallbacks\":" << s.window.hot_fallbacks
               << ",\"hot_offset_sum\":" << s.window.hot_offset_sum
-              << ",\"window_s\":" << s.elapsed << ",\"drain_s\":" << s.drain << "}";
+              << ",\"window_s\":" << s.elapsed << ",\"drain_s\":" << s.drain;
+    auto emit=[](const char* name,const rrl::LatencySummary& h) {
+        std::cout << ",\"" << name << "\":{\"count\":" << h.count << ",\"total_ns\":" << h.total_ns
+                  << ",\"p50_ns\":" << h.p50_ns << ",\"p95_ns\":" << h.p95_ns
+                  << ",\"p99_ns\":" << h.p99_ns << ",\"p999_ns\":" << h.p999_ns << ",\"max_ns\":" << h.max_ns << "}";
+    };
+    emit("successful_attempt",s.attempt.summary());
+    emit("logical_completion",s.logical.summary());
+    emit("logical_scan",s.scan.summary());
+    emit("logical_insert",s.insert.summary());
+    std::cout << "}";
 }
 }  // namespace
 
@@ -295,13 +322,42 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     const auto isolation = latch_only ? leaf::Isolation::LatchOnly : leaf::Isolation::Strict2PL;
     const auto wait_policy = policy.wait_policy == rrl::WaitPolicy::WaitDie ? leaf::WaitPolicy::WaitDie :
         policy.wait_policy == rrl::WaitPolicy::WoundWait ? leaf::WaitPolicy::WoundWait : leaf::WaitPolicy::NoWait;
+    std::size_t leaf_capacity = c.order - 1;
+    if (const char* value = std::getenv("RRL_DENEVA_LEAF_CAPACITY")) {
+        const auto end = value + std::char_traits<char>::length(value);
+        const auto result = std::from_chars(value, end, leaf_capacity);
+        if (result.ec != std::errc{} || result.ptr != end || leaf_capacity < 3)
+            throw std::invalid_argument("RRL_DENEVA_LEAF_CAPACITY must be an integer >= 3");
+    }
+    using G = leaf::Granularity;
+    const bool mixed = adaptive && !gap;
+    const char* requested = std::getenv("RRL_MIXED_PLAN");
+    const std::string plan = mixed && requested ? requested : "exact";
+    auto layout = gap ? G::AdaptiveGap : middle ? G::Middle :
+                  double_range ? G::Double : G::Single;
+    if (mixed) {
+        if (plan == "exact") layout = G::Mixed;
+        else if (plan == "partial") layout = G::MixedCost;
+        else if (plan == "price") layout = G::MixedPrice;
+        else if (plan == "heat") layout = G::MixedHeat;
+        else if (plan == "marginal") layout = G::MixedMarginal;
+        else throw std::invalid_argument("RRL_MIXED_PLAN expects exact, partial, price, heat or marginal");
+    }
+    const char* split = std::getenv("RRL_MIXED_SPLIT");
+    const std::string latch_mode = mixed && split ? split : "blocking";
+    if (latch_mode != "blocking" && latch_mode != "recheck" &&
+        latch_mode != "hint" && latch_mode != "hint-detach")
+        throw std::invalid_argument("RRL_MIXED_SPLIT expects blocking, recheck, hint or hint-detach");
+    const auto latch = latch_mode == "hint-detach" ? leaf::SplitLatch::HintDetach :
+                       latch_mode == "hint" ? leaf::SplitLatch::FullHint :
+                       latch_mode == "recheck" ? leaf::SplitLatch::Recheck : leaf::SplitLatch::Blocking;
+    const char* gauge_env = std::getenv("RRL_DENEVA_LOCK_GAUGE");
+    const std::string gauge = gauge_env ? gauge_env : "exact";
+    if (gauge != "exact" && gauge != "sharded")
+        throw std::invalid_argument("RRL_DENEVA_LOCK_GAUGE expects exact or sharded");
     leaf::Index index(c.order, isolation, wait_policy,
-                      std::chrono::milliseconds(c.wait_timeout_ms),
-                      gap ? leaf::Granularity::AdaptiveGap :
-                      adaptive ? leaf::Granularity::Adaptive :
-                      middle ? leaf::Granularity::Middle :
-                      double_range ? leaf::Granularity::Double
-                                   : leaf::Granularity::Single, c.threads);
+                      std::chrono::milliseconds(c.wait_timeout_ms), layout, c.threads, leaf_capacity, latch,
+                      gauge == "exact" ? leaf::LockGauge::Exact : leaf::LockGauge::Sharded);
     const auto load_start = Clock::now();
     std::vector<leaf::Entry> batch;
     batch.reserve(4096);
@@ -343,6 +399,7 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
               << ",\"transaction_source\":\"" << (stream ? "generated-stream" : "finite-trace") << "\""
               << ",\"ops_per_txn\":1"
               << ",\"range_length\":" << c.width << ",\"seed\":" << c.seed
+              << ",\"leaf_capacity\":" << leaf_capacity
               << ",\"order\":" << c.order << ",\"finite_trace_insert_sample\":" << trace_inserts
               << ",\"finite_trace_operation_sample\":" << c.trace_txns << ",\"load_s\":" << load_s
               << ",\"after_warmup_size\":" << warm_size << ",\"final_size\":" << final_size
@@ -352,12 +409,36 @@ int rrl::run_leaf_range_kvl_adapter(const rrl::WorkloadTrace& shared_trace,
     stats_json(measure);
     std::cout << ",\"metrics\":{\"leaf_s_acquires\":"
               << after.leaf_s_acquires - before.leaf_s_acquires
+              << ",\"lock_gauge\":\"" << gauge << "\""
+              << ",\"live_leaf_locks\":" << after.live_leaf_locks
+              << ",\"peak_leaf_locks\":" << (after.peak_tracked ? std::to_string(after.peak_leaf_locks) : "null");
+    if (mixed) {
+        std::cout << ",\"range_plan\":\"mixed\",\"mixed_plan\":\"" << plan << "\"";
+        std::cout << ",\"split_latch\":\"" << latch_mode << "\""
+                  << ",\"full_hint_hits\":" << after.full_hint_hits - before.full_hint_hits
+                  << ",\"full_hint_splits\":" << after.full_hint_splits - before.full_hint_splits
+                  << ",\"detached_waits\":" << after.detached_waits - before.detached_waits
+                  << ",\"detached_restarts\":" << after.detached_restarts - before.detached_restarts;
+        if (plan != "exact") std::cout << ",\"" << plan << "_enabled\":true";
+    }
+    std::cout << ",\"partial_parent_s\":" << after.partial_parent_s - before.partial_parent_s
+              << ",\"mixed_covers\":" << after.mixed_covers - before.mixed_covers
               << ",\"adaptive_is\":" << after.adaptive_is - before.adaptive_is
               << ",\"adaptive_ix\":" << after.adaptive_ix - before.adaptive_ix
               << ",\"adaptive_fallbacks\":" << after.adaptive_fallbacks - before.adaptive_fallbacks
               << ",\"gap_reads\":" << after.gap_reads - before.gap_reads
               << ",\"gap_writes\":" << after.gap_writes - before.gap_writes
-              << ",\"gap_words\":" << after.gap_words - before.gap_words
+              << ",\"gap_words\":" << after.gap_words - before.gap_words;
+    if (layout == G::MixedPrice || layout == G::MixedHeat || layout == G::MixedMarginal) {
+        std::cout << ",\"ordinary_failures\":" << after.ordinary_failures - before.ordinary_failures
+                  << ",\"ordinary_failure_ns\":" << after.ordinary_failure_ns - before.ordinary_failure_ns
+                  << ",\"split_failures\":" << after.split_failures - before.split_failures
+                  << ",\"stale_splits\":" << after.stale_splits - before.stale_splits
+                  << ",\"split_search_ns\":" << after.split_search_ns - before.split_search_ns
+                  << ",\"split_latch_ns\":" << after.split_latch_ns - before.split_latch_ns
+                  << ",\"split_failure_ns\":" << after.split_failure_ns - before.split_failure_ns;
+    }
+    std::cout << ",\"page_lock_ns\":" << after.page_lock_ns
               << ",\"failure_ns\":" << after.failure_ns
               << ",\"word_ns\":" << after.word_ns
               << ",\"gap_write_words\":" << after.gap_write_words - before.gap_write_words

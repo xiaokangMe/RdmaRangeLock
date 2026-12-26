@@ -169,11 +169,33 @@ def csv_row(output: str) -> dict[str, str]:
         inserts = int(measurement.get("committed_inserts", 0))
         rows = int(measurement.get("committed_scan_rows", 0))
         window = {}
+        mixed_plan = ""
+        if metrics.get("range_plan") == "mixed":
+            mixed_plan = metrics.get("mixed_plan") or next(
+                (mode for mode in ("marginal", "heat", "price", "partial")
+                 if metrics.get(mode + "_enabled")), "exact")
+        latency = {}
+        for series in ("successful_attempt", "logical_completion", "logical_scan", "logical_insert"):
+            if series not in measurement:
+                continue
+            sample = measurement[series]
+            expected = {"logical_scan": scans, "logical_insert": inserts}.get(series, committed)
+            if int(sample["count"]) != expected and (series in ("successful_attempt", "logical_completion")
+                                                      or result.get("transaction_source") == "generated-stream"):
+                raise ValueError(f"{series} sample count mismatch")
+            for key in ("count", "total_ns", "p50_ns", "p95_ns", "p99_ns", "p999_ns", "max_ns"):
+                latency[f"{series}_{key}"] = str(sample[key])
         if "final_rollbacks" in measurement and result.get("transaction_source") == "generated-stream":
             window = {k: str(measurement[k]) for k in WINDOW_FIELDS}
             window["window_schema"] = "window-v2"
         return window_row({
-            **window,
+            **window, **latency,
+            "leaf_capacity": str(result.get("leaf_capacity", "")),
+            "mixed_plan": mixed_plan,
+            "lock_gauge": metrics.get("lock_gauge", ""),
+            "live_leaf_locks": str(metrics.get("live_leaf_locks", "")),
+            "peak_leaf_locks": "NA" if metrics.get("peak_leaf_locks") is None else str(metrics["peak_leaf_locks"]),
+            "split_latch": metrics.get("split_latch", ""),
             "workload": "ycsb-e",
             "index": "deneva" if window and protocol.startswith("deneva-") else "v2",
             "index_impl": "leaf-range-kvl" if protocol.startswith("deneva-") else "v2",
@@ -203,7 +225,10 @@ def csv_row(output: str) -> dict[str, str]:
             "lock_acquires": str(lock_acquires),
             **{key: str(metrics.get(key, "")) for key in (
                 "leaf_s_acquires", "leaf_x_acquires", "parent_s_acquires", "parent_x_acquires",
-                "adaptive_is", "adaptive_ix", "adaptive_fallbacks", "leaf_is", "leaf_ix", "gap_reads", "gap_writes", "gap_words", "gap_write_words", "key_acquires", "row_s_acquires", "row_x_acquires", "leaf_conflicts", "internal_splits", "splits")},
+                "adaptive_is", "adaptive_ix", "adaptive_fallbacks", "mixed_covers", "partial_parent_s", "page_lock_ns", "failure_ns",
+                "full_hint_hits", "full_hint_splits", "detached_waits", "detached_restarts",
+                "ordinary_failures", "ordinary_failure_ns", "split_failures", "split_failure_ns", "split_search_ns", "split_latch_ns", "stale_splits",
+                "leaf_is", "leaf_ix", "gap_reads", "gap_writes", "gap_words", "gap_write_words", "key_acquires", "row_s_acquires", "row_x_acquires", "leaf_conflicts", "internal_splits", "splits")},
             "lock_conflicts": str(measurement.get("conflicts", 0) + measurement.get("deadlocks", 0) + measurement.get("timeouts", 0)),
             "elapsed_ns": str(window_ns),
             "throughput_committed_txn_s": str(measurement["tps"]),

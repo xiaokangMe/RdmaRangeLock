@@ -39,7 +39,19 @@ enum class WaitPolicy { NoWait, WaitDie, WoundWait };
 //   Single: leaf/range S/X only (RDMA_SINGLE_RANGE_LOCK).
 //   Double: leaf/range S/X plus per-row S/X (RDMA_DOUBLE_RANGE_LOCK).
 // Middle fixes ONE granularity per index. Mixed choices require intent locks.
-enum class Granularity { Single, Double, Middle, Adaptive, AdaptiveGap };
+// Mixed covers complete subtrees and boundary leaves in the same scan.
+// MixedMarginal prices extra coverage using local first attempts and
+// ordinary insert failures. All Mixed variants have the same lock rules.
+enum class Granularity {
+    Single, Double, Middle, Adaptive, AdaptiveGap, Mixed, MixedCost, MixedPrice, MixedHeat, MixedMarginal
+};
+
+// All modes validate the split under X. FullHint skips the initial
+// exclusive leaf probe for a matching full version. HintDetach also
+// drops the parent shared latch before waiting for a busy leaf.
+enum class SplitLatch { Blocking, Recheck, FullHint, HintDetach };
+// Sharded is for quiescent snapshots. Do not report a cross-thread peak.
+enum class LockGauge { Exact, Sharded };
 
 struct Entry {
     idx_key_t key{0};
@@ -51,8 +63,15 @@ struct Entry {
 };
 
 struct Metrics {
-    unsigned failure_ns=0, word_ns=0;
+    // In-window failed insert attempts timed by the execution adapter.
+    std::uint64_t ordinary_failures=0, ordinary_failure_ns=0, split_failures=0, split_failure_ns=0;
+    std::uint64_t split_search_ns=0, split_latch_ns=0, stale_splits=0;
+    // Physical insert descent events. These include unsuccessful attempts.
+    std::uint64_t full_hint_hits=0, full_hint_splits=0, detached_waits=0, detached_restarts=0;
+    unsigned failure_ns=0, word_ns=0, page_lock_ns=0;
     std::uint64_t gap_reads=0, gap_writes=0, gap_words=0, gap_write_words=0, leaf_is=0, leaf_ix=0;
+    // Successful cover calls selecting both internal and leaf shared locks.
+    std::uint64_t mixed_covers{0}, partial_parent_s{0};
     std::uint64_t adaptive_is{0};
     std::uint64_t adaptive_ix{0};
     std::uint64_t adaptive_fallbacks{0};
@@ -83,7 +102,8 @@ struct Metrics {
     std::uint64_t release_ns{0};
     std::uint64_t tree_latch_wait_ns{0};
     std::size_t live_leaf_locks{0};
-    std::size_t peak_leaf_locks{0};
+    bool peak_tracked{true};
+    std::size_t peak_leaf_locks{0}; // meaningful only if peak_tracked
     std::size_t pages{0};
 };
 
@@ -116,12 +136,16 @@ public:
     explicit Index(std::size_t order = 128, Isolation isolation = Isolation::Strict,
                    WaitPolicy policy = WaitPolicy::NoWait,
                    std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(100),
-                   Granularity granularity = Granularity::Single, unsigned workers = 1);
+                   Granularity granularity = Granularity::Single, unsigned workers = 1,
+                   std::size_t leaf_capacity = 0, // 0 uses order - 1 physical records
+                   SplitLatch split_latch = SplitLatch::Blocking,
+                   LockGauge gauge = LockGauge::Exact);
     ~Index();
     Index(const Index&) = delete;
     Index& operator=(const Index&) = delete;
 
-    std::unique_ptr<Transaction> begin(txnid_t age = 0);
+    // A retry of the same logical request need not heat the same slots again.
+    std::unique_ptr<Transaction> begin(txnid_t age = 0, bool retry = false);
     // Returns Conflict when optimistic revalidation fails; the transaction is
     // already rolled back and can be retried from the beginning.
     Status commit(Transaction&);
@@ -138,7 +162,7 @@ public:
     std::size_t size() const;
     std::size_t height() const;
     Metrics metrics() const;
-    void observe_failure(std::uint64_t ns);
+    void observe_failure(std::uint64_t ns, const Transaction* failed = nullptr);
     bool wounded(const Transaction&) const;
 private:
     std::unique_ptr<Impl> impl_;
